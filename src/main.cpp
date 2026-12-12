@@ -110,7 +110,8 @@ configuration(const wchar_t *path)
 {
     auto table = toml::parse_file(std::wstring_view(path));
     for (auto &[name, value] : table)
-        if (name != "mode" && name != "listen" && name != "endpoint" && name != "key")
+        if (name != "mode" && name != "listen" && name != "endpoint" && name != "key" &&
+            name != "udp_path_lifetime_seconds")
             throw std::runtime_error("unknown configuration field: " + std::string(name.str()));
     auto require = [&](std::string_view name) {
         auto value = table[name].value<std::string>();
@@ -137,7 +138,15 @@ configuration(const wchar_t *path)
         asio::ip::make_address_v4(host);
     else if (host == "0.0.0.0" || host == "10.200.0.1")
         throw std::runtime_error("endpoint must be a reachable server address");
-    return { server, std::move(address), decode_key(require("key")) };
+    ft::Config config{ server, std::move(address), decode_key(require("key")) };
+    if (table.contains("udp_path_lifetime_seconds"))
+    {
+        const auto lifetime = table["udp_path_lifetime_seconds"].value_exact<std::int64_t>();
+        if (!lifetime || *lifetime < 1 || *lifetime > 3600)
+            throw std::runtime_error("udp_path_lifetime_seconds must be an integer in 1..3600");
+        config.udp_path_lifetime = std::chrono::seconds(*lifetime);
+    }
+    return config;
 }
 
 int

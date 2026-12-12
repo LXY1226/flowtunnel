@@ -36,6 +36,8 @@ jobs:
 
       - name: Run WinDivert end-to-end tests
         run: |
+          python -m pip install -r tests/requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Wire test dependencies failed to install' }
           $exe = Join-Path $PWD 'bin/flowtunnel.exe'
           $ruleName = 'FlowTunnel-CI-VirtualPeer-' + [Guid]::NewGuid().ToString('N')
           New-NetFirewallRule -Name $ruleName -DisplayName 'FlowTunnel CI virtual peer' -Direction Inbound -Action Allow -Protocol TCP -RemoteAddress 10.200.0.1 -Program $exe -Profile Any | Out-Null
@@ -44,6 +46,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'WinDivert end-to-end tests failed' }
             python -u tests/datagram_wire.py --exe $exe --results "$PWD/test-results/ci-wire"
             if ($LASTEXITCODE -ne 0) { throw 'Fake TCP wire tests failed' }
+            python -u tests/datagram_rotation.py --exe $exe --results "$PWD/test-results/ci-rotation"
+            if ($LASTEXITCODE -ne 0) { throw 'UDP path rotation tests failed' }
+            python -u tests/datagram_rotation.py --scenario overlap --exe $exe --results "$PWD/test-results/ci-overlap"
+            if ($LASTEXITCODE -ne 0) { throw 'UDP overlapping recovery tests failed' }
           } finally {
             Remove-NetFirewallRule -Name $ruleName
           }
@@ -63,6 +69,10 @@ jobs:
             test-results/ci/*.txt
             test-results/ci-wire/*.json
             test-results/ci-wire/*.log
+            test-results/ci-rotation/*.json
+            test-results/ci-rotation/*.log
+            test-results/ci-overlap/*.json
+            test-results/ci-overlap/*.log
           if-no-files-found: ignore
           retention-days: 14
 

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -171,6 +173,35 @@ Packet::has_marker() const
     return false;
 }
 
+std::optional<std::uint16_t>
+Packet::maximum_segment_size() const
+{
+    if (protocol != 6 || fragment != 0 || !(flags & Syn))
+        return std::nullopt;
+    auto options = std::span<const std::uint8_t>(bytes).subspan(ip_len + 20, transport_len - 20);
+    std::optional<std::uint16_t> mss;
+    while (!options.empty())
+    {
+        if (options[0] == 0)
+            break;
+        if (options[0] == 1)
+        {
+            options = options.subspan(1);
+            continue;
+        }
+        if (options.size() < 2 || options[1] < 2 || options[1] > options.size())
+            return std::nullopt;
+        if (options[0] == 2)
+        {
+            if (options[1] != 4)
+                return std::nullopt;
+            mss = read16(options, 2);
+        }
+        options = options.subspan(options[1]);
+    }
+    return mss;
+}
+
 void
 Packet::reflect(std::uint16_t port, bool reverse)
 {
@@ -199,9 +230,12 @@ tcp_packet(
     std::uint32_t ack,
     std::uint8_t flags,
     std::span<const std::uint8_t> payload,
-    bool marker)
+    bool marker,
+    std::uint16_t mss)
 {
-    const auto header = 20 + (marker ? Marker.size() : 0);
+    const bool syn = flags & Syn;
+    const bool scaled = marker && (flags & Syn);
+    const auto header = 20 + (marker ? Marker.size() : 0) + (syn ? 4 : 0) + (scaled ? 4 : 0);
     if (payload.size() > 65535 - 20 - header)
     {
         throw std::length_error("TCP payload exceeds IPv4 maximum size");
@@ -213,10 +247,22 @@ tcp_packet(
     write32(bytes, 28, ack);
     bytes[32] = static_cast<std::uint8_t>((header / 4) << 4);
     bytes[33] = flags;
-    write16(bytes, 34, 65535);
+    write16(bytes, 34, static_cast<std::uint16_t>((flags & Syn) ? 65535 : FakeWindowBytes >> FakeWindowScale));
     if (marker)
     {
         std::copy(Marker.begin(), Marker.end(), bytes.begin() + 40);
+    }
+    const auto options = 40 + (marker ? Marker.size() : 0);
+    if (syn)
+    {
+        bytes[options] = 2;
+        bytes[options + 1] = 4;
+        write16(bytes, options + 2, mss);
+    }
+    if (scaled)
+    {
+        const std::array<std::uint8_t, 4> scale{ 1, 3, 3, FakeWindowScale };
+        std::copy(scale.begin(), scale.end(), bytes.begin() + options + 4);
     }
     std::copy(payload.begin(), payload.end(), bytes.begin() + 20 + header);
     return bytes;
@@ -358,52 +404,71 @@ DatagramAssembler::add(std::span<const std::uint8_t> fragment)
     {
         throw std::runtime_error("invalid datagram fragment bounds");
     }
-    if (total == 0)
-    {
-        return Bytes{};
-    }
     const auto now = std::chrono::steady_clock::now();
-    for (auto it = groups_.begin(); it != groups_.end();)
+    while (!groups_.empty() && now - groups_.front().created > AssemblyTimeout)
     {
-        if (now - it->second.created > AssemblyTimeout)
+        erase_group(groups_.begin());
+        ++statistics_.expired;
+    }
+    const auto found = by_id_.find(id);
+    auto it = found == by_id_.end() ? groups_.end() : found->second;
+    if (it != groups_.end())
+    {
+        const auto fail = [&]() -> std::optional<Bytes> {
+            erase_group(it);
+            throw std::runtime_error("overlapping or inconsistent datagram fragments");
+        };
+        if (total != it->total)
+            return fail();
+        for (const auto &part : it->parts)
         {
-            size_ -= it->second.size;
-            it = groups_.erase(it);
-        }
-        else
-        {
-            ++it;
+            if (overlaps(offset, payload.size(), part.offset, part.data.size()))
+                return fail();
         }
     }
-    auto it = groups_.find(id);
+    else if (payload.size() == total)
+    {
+        return Bytes(payload.begin(), payload.end());
+    }
+
+    const auto evict_oldest = [&] {
+        auto oldest = groups_.begin();
+        if (oldest == it)
+            ++oldest;
+        // A single datagram is smaller than the buffer, so byte pressure always has another group to evict.
+        assert(oldest != groups_.end());
+        erase_group(oldest);
+    };
+    if (it == groups_.end() && groups_.size() >= MaxGroups)
+    {
+        evict_oldest();
+        ++statistics_.slot_evictions;
+    }
+    while (size_ + payload.size() > MaxBufferedBytes)
+    {
+        evict_oldest();
+        ++statistics_.byte_evictions;
+    }
     if (it == groups_.end())
     {
-        if (groups_.size() >= 64 || size_ + payload.size() > (1u << 20))
+        groups_.push_back(Group{ id, total, {}, 0, now });
+        it = std::prev(groups_.end());
+        try
         {
-            throw std::runtime_error("datagram reassembly limit exceeded");
+            by_id_.emplace(id, it);
         }
-        it = groups_.emplace(id, Group{ total, {}, 0, now }).first;
-    }
-    auto &group = it->second;
-    const auto fail = [&]() -> std::optional<Bytes> {
-        size_ -= group.size;
-        groups_.erase(it);
-        throw std::runtime_error("overlapping or inconsistent datagram fragments");
-    };
-    if (total != group.total || size_ + payload.size() > (1u << 20))
-    {
-        return fail();
-    }
-    for (const auto &part : group.parts)
-    {
-        if (overlaps(offset, payload.size(), part.offset, part.data.size()))
+        catch (...)
         {
-            return fail();
+            groups_.erase(it);
+            throw;
         }
     }
+    auto &group = *it;
     group.parts.push_back(Part{ offset, Bytes(payload.begin(), payload.end()) });
     group.size += payload.size();
     size_ += payload.size();
+    statistics_.peak_groups = std::max(statistics_.peak_groups, groups_.size());
+    statistics_.peak_bytes = std::max(statistics_.peak_bytes, size_);
     if (group.size != group.total)
     {
         return std::nullopt;
@@ -413,8 +478,24 @@ DatagramAssembler::add(std::span<const std::uint8_t> fragment)
     {
         std::copy(part.data.begin(), part.data.end(), result.begin() + part.offset);
     }
-    size_ -= group.size;
-    groups_.erase(it);
+    erase_group(it);
+    return result;
+}
+
+void
+DatagramAssembler::erase_group(Groups::iterator group)
+{
+    size_ -= group->size;
+    by_id_.erase(group->id);
+    groups_.erase(group);
+}
+
+DatagramAssembler::Statistics
+DatagramAssembler::statistics() const
+{
+    auto result = statistics_;
+    result.groups = groups_.size();
+    result.bytes = size_;
     return result;
 }
 

@@ -1,16 +1,17 @@
 #include "stream.hpp"
+#include "android_network.hpp"
 
 #include <asio/experimental/parallel_group.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <exception>
 #include <iostream>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
-#include <syncstream>
 #include <unordered_set>
 
 namespace ft {
@@ -127,6 +128,7 @@ public:
     }
     ~Deadline() { cancel(); }
     void cancel() { timer_.cancel(); }
+    bool expired() const { return timer_.expiry() <= std::chrono::steady_clock::now(); }
 };
 
 asio::awaitable<void>
@@ -170,8 +172,6 @@ asio::awaitable<void>
 write_record(const Socket &socket, const std::shared_ptr<Session> &session, std::span<const std::uint8_t> plaintext)
 {
     auto record = session->seal(plaintext);
-    if (record.size() > MaxRecord)
-        throw std::runtime_error("encrypted TCP record too large");
     auto size = static_cast<std::uint32_t>(record.size());
     std::array<std::uint8_t, 4> header{ static_cast<std::uint8_t>(size >> 24),
                                         static_cast<std::uint8_t>(size >> 16),
@@ -255,7 +255,7 @@ receive_records(const Socket &remote, const Socket &local, const std::shared_ptr
             stage = "read_tunnel_body";
             co_await asio::async_read(*remote, asio::buffer(record), use_awaitable);
             stage = "decrypt";
-            if (expected == 0 || load_counter(record) != expected)
+            if (load_counter(record) != expected)
                 throw std::runtime_error("encrypted TCP record counter is not consecutive");
             auto plaintext = session->open(record);
             ++expected;
@@ -357,8 +357,10 @@ serve_connection(Socket local, Key key, std::uint16_t listen_port)
         const std::array<std::uint8_t, 1> ready{ ServerReady };
         phase = "write_server_ready";
         co_await write_record(local, accepted.session, ready);
-        std::osyncstream(std::cout) << "TCP connected peer=" << local->remote_endpoint() << " target=" << info.port
-                                    << std::endl;
+        auto peer = local->remote_endpoint();
+        std::fprintf(stdout, "TCP connected peer=%s:%u target=%u\n", peer.address().to_string().c_str(),
+                     static_cast<unsigned>(peer.port()), static_cast<unsigned>(info.port));
+        std::fflush(stdout);
         phase = "bridge";
         co_await bridge(remote, local, accepted.session);
     }
@@ -390,7 +392,26 @@ relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_
         auto destinations = co_await resolver->async_resolve(
             tcp::v4(), endpoint.substr(0, split), endpoint.substr(split + 1), use_awaitable);
         phase = "connect_tunnel";
+#ifdef __ANDROID__
+        asio::error_code connect_error = asio::error::host_not_found;
+        for (const auto &destination : destinations)
+        {
+            if (deadline.expired())
+                throw std::system_error(asio::error::timed_out);
+            remote->open(tcp::v4());
+            protect_transport_socket(remote->native_handle());
+            co_await remote->async_connect(destination.endpoint(), asio::redirect_error(use_awaitable, connect_error));
+            if (!connect_error)
+                break;
+            close_socket(remote);
+            if (connect_error == asio::error::operation_aborted)
+                break;
+        }
+        if (connect_error)
+            throw std::system_error(connect_error);
+#else
         co_await asio::async_connect(*remote, destinations, use_awaitable);
+#endif
         auto hello = new_client_hello(key, Stream, port);
         phase = "write_hello";
         co_await write_handshake(remote, RequestPrefix, hello);
@@ -451,7 +472,9 @@ report(std::exception_ptr failure, std::string_view peer)
 {
     if (!failure || cancelled(failure))
         return;
-    std::osyncstream(std::cerr) << "TCP session peer=" << peer << ": " << format_stream_error(failure) << '\n';
+    std::fprintf(stderr, "TCP session peer=%.*s: %s\n", static_cast<int>(peer.size()), peer.data(),
+                 format_stream_error(failure).c_str());
+    std::fflush(stderr);
 }
 
 } // namespace

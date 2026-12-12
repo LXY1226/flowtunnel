@@ -1,0 +1,63 @@
+--- a/libnfnetlink-1.0.2/include/libnfnetlink/libnfnetlink.h
++++ b/libnfnetlink-1.0.2/include/libnfnetlink/libnfnetlink.h
+@@ -18,7 +18,7 @@
+ #include <stdint.h>
+ #include <sys/socket.h>	/* for sa_family_t */
+ #include <linux/netlink.h>
+-#include <libnfnetlink/linux_nfnetlink.h>
++#include <linux/netfilter/nfnetlink.h>
+ 
+ #ifndef NETLINK_NETFILTER
+ #define NETLINK_NETFILTER 12
+--- a/libnetfilter_queue-1.0.5/include/libnetfilter_queue/libnetfilter_queue.h
++++ b/libnetfilter_queue-1.0.5/include/libnetfilter_queue/libnetfilter_queue.h
+@@ -16,7 +16,7 @@
+ #include <sys/time.h>
+ #include <libnfnetlink/libnfnetlink.h>
+ 
+-#include <libnetfilter_queue/linux_nfnetlink_queue.h>
++#include <linux/netfilter/nfnetlink_queue.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+--- a/libnetfilter_queue-1.0.5/src/extra/ipv4.c
++++ b/libnetfilter_queue-1.0.5/src/extra/ipv4.c
+@@ -164,7 +164,7 @@
+ 			inet_ntop(AF_INET, &src, src_str, INET_ADDRSTRLEN),
+ 			inet_ntop(AF_INET, &dst, dst_str, INET_ADDRSTRLEN),
+-			ntohs(iph->tot_len), IPTOS_TOS(iph->tos),
++			ntohs(iph->tot_len), (iph->tos & 0x1e),
+-			IPTOS_PREC(iph->tos), iph->ttl, ntohs(iph->id),
++			(iph->tos & 0xe0), iph->ttl, ntohs(iph->id),
+ 			iph->protocol);
+ 
+ 	return ret;
+--- a/libnetfilter_queue-1.0.5/src/extra/tcp.c
++++ b/libnetfilter_queue-1.0.5/src/extra/tcp.c
+@@ -17,6 +17,7 @@
+ #include <netinet/ip6.h>
+ #define _GNU_SOURCE
+ #include <netinet/tcp.h>
++#include <linux/tcp.h>
+ 
+ #include <libnetfilter_queue/libnetfilter_queue.h>
+ #include <libnetfilter_queue/libnetfilter_queue_tcp.h>
+@@ -133,18 +134,6 @@
+ /**
+  * @}
+  */
+-
+-/*
+- *	The union cast uses a gcc extension to avoid aliasing problems
+- *  (union is compatible to any of its members)
+- *  This means this part of the code is -fstrict-aliasing safe now.
+- */
+-union tcp_word_hdr {
+-	struct tcphdr hdr;
+-	uint32_t  words[5];
+-};
+-
+-#define tcp_flag_word(tp) ( ((union tcp_word_hdr *)(tp))->words[3])
+ 
+ /**
+  * nfq_pkt_snprintf_tcp_hdr - print tcp header into one buffer in a humnan

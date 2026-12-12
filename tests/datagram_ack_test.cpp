@@ -46,17 +46,29 @@ traffic_does_not_postpone_an_existing_deadline()
 }
 
 void
-bulk_traffic_acks_on_the_byte_threshold()
+sub_mib_traffic_waits_for_200ms()
 {
     constexpr std::uint32_t initial = 700;
     Ack ack(initial);
     const Ack::TimePoint start{};
-    require(!ack.observe(initial + Ack::ByteThreshold - 1, start), "byte threshold fired early");
-    require(ack.observe(initial + Ack::ByteThreshold, start), "byte threshold did not ACK bulk traffic");
+    require(!ack.observe(initial + 16 * 1024, start), "16 KiB traffic requested an immediate ACK");
+    require(!ack.observe(initial + 64 * 1024, start + 199ms), "64 KiB traffic ACK preceded 200ms");
+    require(ack.due(start + 200ms), "sub-MiB traffic was not acknowledged at 200ms");
+}
+
+void
+bulk_traffic_acks_on_the_byte_threshold()
+{
+    constexpr std::uint32_t initial = 700;
+    constexpr std::uint32_t threshold = 1024 * 1024;
+    Ack ack(initial);
+    const Ack::TimePoint start{};
+    require(!ack.observe(initial + threshold - 1, start), "1 MiB byte threshold fired early");
+    require(ack.observe(initial + threshold, start), "1 MiB byte threshold did not ACK bulk traffic");
     ack.sent();
-    require(!ack.observe(initial + 2 * Ack::ByteThreshold - 1, start + 1ms),
+    require(!ack.observe(initial + 2 * threshold - 1, start + 1ms),
             "ACK accounting retained already acknowledged bytes");
-    require(ack.observe(initial + 2 * Ack::ByteThreshold, start + 1ms),
+    require(ack.observe(initial + 2 * threshold, start + 1ms),
             "second bulk interval did not independently reach its byte threshold");
 }
 
@@ -117,6 +129,7 @@ test_datagram_ack()
 {
     sparse_traffic_has_a_bounded_ack_delay();
     traffic_does_not_postpone_an_existing_deadline();
+    sub_mib_traffic_waits_for_200ms();
     bulk_traffic_acks_on_the_byte_threshold();
     outbound_payload_consumes_a_pending_ack();
     loss_reordering_and_sequence_wrap_do_not_regress_ack_progress();

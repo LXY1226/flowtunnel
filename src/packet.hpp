@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <list>
 #include <map>
 #include <optional>
 #include <span>
@@ -18,6 +19,8 @@ inline constexpr std::uint8_t Syn = 2;
 inline constexpr std::uint8_t Rst = 4;
 inline constexpr std::uint8_t Psh = 8;
 inline constexpr std::uint8_t Ack = 16;
+inline constexpr std::uint32_t FakeWindowBytes = 1024 * 1024;
+inline constexpr std::uint8_t FakeWindowScale = 8;
 inline constexpr std::size_t FragmentHeader = 13;
 inline constexpr std::size_t MaxDatagram = 65507;
 
@@ -39,6 +42,7 @@ struct Packet
     static Packet parse(Bytes bytes);
     std::span<const std::uint8_t> payload() const;
     bool has_marker() const;
+    std::optional<std::uint16_t> maximum_segment_size() const;
     void reflect(std::uint16_t port, bool reverse);
 };
 
@@ -52,7 +56,8 @@ tcp_packet(
     std::uint32_t ack,
     std::uint8_t flags,
     std::span<const std::uint8_t> payload,
-    bool marker = false);
+    bool marker = false,
+    std::uint16_t mss = 1460);
 Bytes
 udp_packet(
     std::uint32_t src,
@@ -88,7 +93,19 @@ private:
 class DatagramAssembler
 {
 public:
+    static constexpr std::size_t MaxGroups = 1024;
+    static constexpr std::size_t MaxBufferedBytes = 4u << 20;
+    struct Statistics
+    {
+        std::size_t groups = 0, bytes = 0, peak_groups = 0, peak_bytes = 0;
+        std::uint64_t slot_evictions = 0, byte_evictions = 0, expired = 0;
+    };
+
+    DatagramAssembler() = default;
+    DatagramAssembler(const DatagramAssembler &) = delete;
+    DatagramAssembler &operator=(const DatagramAssembler &) = delete;
     std::optional<Bytes> add(std::span<const std::uint8_t> fragment);
+    Statistics statistics() const;
 
 private:
     struct Part
@@ -98,13 +115,18 @@ private:
     };
     struct Group
     {
+        std::uint64_t id;
         std::size_t total;
         std::vector<Part> parts;
         std::size_t size = 0;
         std::chrono::steady_clock::time_point created;
     };
-    std::map<std::uint64_t, Group> groups_;
+    using Groups = std::list<Group>;
+    void erase_group(Groups::iterator group);
+    Groups groups_;
+    std::map<std::uint64_t, Groups::iterator> by_id_;
     std::size_t size_ = 0;
+    Statistics statistics_;
 };
 
 std::vector<Bytes>

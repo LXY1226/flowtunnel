@@ -44,6 +44,17 @@ write16(ft::Bytes &bytes, std::size_t offset, std::uint16_t value)
 }
 
 ft::Bytes
+with_tcp_options(std::span<const std::uint8_t> options, std::uint8_t flags = ft::Syn)
+{
+    auto bytes = ft::tcp_packet(Client, Virtual, 1, 2, 0, 0, flags, {});
+    bytes.resize(40);
+    bytes.insert(bytes.end(), options.begin(), options.end());
+    write16(bytes, 2, static_cast<std::uint16_t>(bytes.size()));
+    bytes[32] = static_cast<std::uint8_t>(((20 + options.size()) / 4) << 4);
+    return bytes;
+}
+
+ft::Bytes
 patterned(std::size_t size)
 {
     ft::Bytes bytes(size);
@@ -95,7 +106,7 @@ test_parse_and_marker()
     invalid[0] = 0x44;
     reject([&] { ft::Packet::parse(invalid); }, "undersized IPv4 header accepted");
     invalid = plain;
-    write16(invalid, 2, 41);
+    write16(invalid, 2, static_cast<std::uint16_t>(plain.size() + 1));
     reject([&] { ft::Packet::parse(invalid); }, "oversized IPv4 total length accepted");
     invalid = plain;
     write16(invalid, 2, 19);
@@ -116,11 +127,9 @@ test_parse_and_marker()
     const std::array<std::uint8_t, 8> marker{ 254, 8, 'F', 'T', '0', '1', 0, 1 };
     for (const auto &prefix : std::vector<ft::Bytes>{ {}, { 1, 1, 1, 1 }, { 2, 4, 5, 180 } })
     {
-        auto bytes = plain;
-        bytes.insert(bytes.end(), prefix.begin(), prefix.end());
-        bytes.insert(bytes.end(), marker.begin(), marker.end());
-        write16(bytes, 2, static_cast<std::uint16_t>(bytes.size()));
-        bytes[32] = static_cast<std::uint8_t>(((20 + prefix.size() + marker.size()) / 4) << 4);
+        auto options = prefix;
+        options.insert(options.end(), marker.begin(), marker.end());
+        auto bytes = with_tcp_options(options);
         require(ft::Packet::parse(bytes).has_marker(), "valid marker with TCP options rejected");
     }
     for (const auto &options : std::vector<ft::Bytes>{ { 0, 0, 0, 0, 254, 8, 'F', 'T', '0', '1', 0, 1 },
@@ -128,12 +137,78 @@ test_parse_and_marker()
                                                        { 254, 8, 'F', 'T' },
                                                        { 254, 8, 'F', 'T', '0', '1', 0, 2 } })
     {
-        auto bytes = plain;
-        bytes.insert(bytes.end(), options.begin(), options.end());
-        write16(bytes, 2, static_cast<std::uint16_t>(bytes.size()));
-        bytes[32] = static_cast<std::uint8_t>(((20 + options.size()) / 4) << 4);
+        auto bytes = with_tcp_options(options);
         require(!ft::Packet::parse(bytes).has_marker(), "invalid or terminated marker options accepted");
     }
+}
+
+void
+test_window_advertisement()
+{
+    const std::array<std::uint8_t, 4> scale{ 1, 3, 3, 8 };
+    for (const auto flags : { ft::Syn, static_cast<std::uint8_t>(ft::Syn | ft::Ack) })
+    {
+        const auto packet = ft::Packet::parse(ft::tcp_packet(Client, Virtual, 1234, 5678, 100, 200, flags, {}, true));
+        require(packet.transport_len == 36 && packet.payload().empty(), "SYN options changed the packet layout");
+        require(packet.has_marker() && std::ranges::equal(std::span(packet.bytes).last(4), scale),
+                "Fake TCP SYN window scale option changed");
+        require(packet.bytes[34] == 255 && packet.bytes[35] == 255, "SYN window was scaled before negotiation");
+    }
+    for (const bool marker : { false, true })
+    {
+        for (const auto flags : { ft::Ack, static_cast<std::uint8_t>(ft::Psh | ft::Ack) })
+        {
+            const auto payload = flags & ft::Psh ? patterned(31) : ft::Bytes{};
+            const auto packet =
+                ft::Packet::parse(ft::tcp_packet(Client, Virtual, 1234, 5678, 100, 200, flags, payload, marker));
+            const auto window = static_cast<std::uint32_t>((packet.bytes[34] << 8) | packet.bytes[35]);
+            require(window == 4096 && (window << ft::FakeWindowScale) == 1048576,
+                    "Fake TCP post-SYN window was not exactly one MiB");
+            require(packet.transport_len == (marker ? 28u : 20u),
+                    "post-SYN packet advertised a window scale or changed its header layout");
+            require(std::ranges::equal(packet.payload(), payload), "window advertisement changed payload");
+        }
+    }
+
+    const auto plain = ft::Packet::parse(ft::tcp_packet(Client, Virtual, 1234, 5678, 100, 0, ft::Syn, {}));
+    require(plain.transport_len == 24 && plain.maximum_segment_size() == 1460,
+            "plain SYN did not advertise its maximum segment size");
+}
+
+void
+test_maximum_segment_size()
+{
+    const auto payload = patterned(19);
+    for (const auto flags : { ft::Syn, static_cast<std::uint8_t>(ft::Syn | ft::Ack) })
+    {
+        const auto packet = ft::Packet::parse(ft::tcp_packet(Client, Virtual, 1234, 5678, 100, 200, flags, payload, true, 960));
+        const std::array<std::uint8_t, 4> mss{ 2, 4, 3, 192 };
+        require(packet.transport_len == 36 && packet.maximum_segment_size() == 960 && packet.has_marker(),
+                "SYN maximum segment size or marker changed");
+        require(std::ranges::equal(std::span(packet.bytes).subspan(48, 4), mss), "MSS option was not network byte order");
+        require(packet.seq == 100 && packet.ack == 200 && packet.flags == flags &&
+                    std::ranges::equal(packet.payload(), payload),
+                "SYN MSS advertisement changed sequence or payload");
+    }
+    const auto data = ft::Packet::parse(ft::tcp_packet(Client, Virtual, 1, 2, 100, 200, ft::Psh | ft::Ack, patterned(960), false, 960));
+    require(data.bytes.size() == 1000 && data.transport_len == 20 && !data.maximum_segment_size(),
+            "960-byte segment did not fit a 1000-byte IPv4 packet");
+
+    require(!ft::Packet::parse(with_tcp_options({})).maximum_segment_size(), "absent MSS option produced a value");
+    const std::array<std::uint8_t, 12> padded{ 1, 1, 1, 1, 2, 4, 3, 192, 0, 0, 0, 0 };
+    require(ft::Packet::parse(with_tcp_options(padded)).maximum_segment_size() == 960,
+            "MSS option after NOPs was not parsed");
+    require(!ft::Packet::parse(with_tcp_options(padded, ft::Ack)).maximum_segment_size(),
+            "MSS option outside SYN was used");
+    const std::array<std::uint8_t, 4> zero{ 2, 4, 0, 0 };
+    require(ft::Packet::parse(with_tcp_options(zero)).maximum_segment_size() == 0, "zero MSS value was hidden");
+    for (const auto &options : std::vector<ft::Bytes>{ { 2, 3, 3, 192 }, { 2, 8, 0, 0 }, { 1, 1, 1, 2 },
+                                                       { 2, 4, 3, 192, 254, 8, 'F', 'T' },
+                                                       { 0, 0, 0, 0, 2, 4, 3, 192 } })
+        require(!ft::Packet::parse(with_tcp_options(options)).maximum_segment_size(),
+                "malformed or terminated MSS options produced a value");
+    require(!ft::Packet::parse(ft::udp_packet(Client, Virtual, 1, 2, {})).maximum_segment_size(),
+            "UDP packet produced a TCP MSS value");
 }
 
 void
@@ -269,17 +344,114 @@ test_datagram_fragments()
     empty_body.resize(ft::FragmentHeader);
     reject([&] { ft::DatagramAssembler{}.add(empty_body); }, "empty fragment of nonempty datagram accepted");
 
-    ft::DatagramAssembler limited;
-    for (std::uint64_t id = 0; id < 64; ++id)
+    ft::DatagramAssembler identity;
+    for (const auto &complete : { ft::split_datagram(patterned(4096), 123, 4096)[0],
+                                 ft::split_datagram({}, 123, 1100)[0] })
     {
-        require(!limited.add(ft::split_datagram(patterned(1101), id, 1100)[0]), "incomplete datagram delivered");
+        require(!identity.add(parts[0]), "incomplete identity test datagram delivered");
+        reject([&] { identity.add(complete); }, "complete datagram bypassed a conflicting cached identity");
+        require(identity.statistics().groups == 0 && identity.statistics().bytes == 0,
+                "conflicting complete datagram retained cached state");
     }
-    reject(
-        [&] { limited.add(ft::split_datagram(patterned(1101), 64, 1100)[0]); },
-        "tunnel incomplete assembly limit not enforced");
+    require(identity.add(ft::split_datagram(patterned(4096), 123, 4096)[0]) == patterned(4096),
+            "fresh complete datagram failed after conflicting identity was removed");
+    require(identity.statistics().peak_groups == 1 && identity.statistics().peak_bytes == 1100,
+            "complete datagrams changed cache occupancy peaks");
+}
+
+void
+test_datagram_slot_pressure()
+{
+    const auto payload = patterned(1101);
+    ft::DatagramAssembler assembler;
+    for (std::uint64_t index = 0; index < 1024; ++index)
+    {
+        require(!assembler.add(ft::split_datagram(payload, 10000 - index, 1100)[0]),
+                "incomplete datagram delivered while filling slots");
+    }
+    const auto full = assembler.statistics();
+    require(full.groups == 1024 && full.bytes == 1024 * 1100 && full.slot_evictions == 0,
+            "assembler could not retain 1024 incomplete datagrams");
+    for (std::uint64_t id = 20000; id < 20100; ++id)
+    {
+        require(assembler.add(ft::split_datagram(ft::Bytes{ 42 }, id, 1100)[0]) == ft::Bytes{ 42 },
+                "complete single-fragment stream blocked by full slots");
+    }
+    require(assembler.add(ft::split_datagram({}, 20100, 1100)[0]) == ft::Bytes{},
+            "empty datagram blocked by full slots");
+    require(assembler.statistics().groups == full.groups && assembler.statistics().bytes == full.bytes &&
+                assembler.statistics().slot_evictions == 0,
+            "complete datagrams displaced pending assemblies");
+
+    const auto newest = ft::split_datagram(payload, 30000, 1100);
+    require(!assembler.add(newest[0]), "first fragment delivered during slot eviction");
+    require(assembler.statistics().groups == 1024 && assembler.statistics().slot_evictions == 1,
+            "slot pressure did not evict exactly one assembly");
+    require(assembler.add(newest[1]) == payload, "new datagram could not complete after slot eviction");
+    require(!assembler.add(ft::split_datagram(payload, 10000, 1100)[1]),
+            "oldest datagram survived slot pressure");
+    require(assembler.add(ft::split_datagram(payload, 8977, 1100)[1]) == payload,
+            "slot eviction followed datagram ID order instead of creation order");
+
+    const auto pending = assembler.statistics();
     std::this_thread::sleep_for(std::chrono::milliseconds(3100));
-    require(
-        !limited.add(ft::split_datagram(patterned(1101), 64, 1100)[0]), "expired tunnel assembly storage not released");
+    require(assembler.add(ft::split_datagram(ft::Bytes{ 7 }, 40000, 1100)[0]) == ft::Bytes{ 7 },
+            "single-fragment delivery failed while expiring cached datagrams");
+    const auto expired = assembler.statistics();
+    require(expired.groups == 0 && expired.bytes == 0 && expired.expired == pending.groups &&
+                expired.peak_groups == 1024 && expired.peak_bytes == pending.peak_bytes,
+            "expiration did not release storage or preserve cache statistics");
+}
+
+void
+test_datagram_byte_pressure()
+{
+    const auto large = patterned(65507);
+    const auto fill = [&](ft::DatagramAssembler &assembler) {
+        for (std::uint64_t index = 0; index < 64; ++index)
+        {
+            require(!assembler.add(ft::split_datagram(large, 10000 - index, 65506)[0]),
+                    "incomplete datagram delivered while filling bytes");
+        }
+        require(!assembler.add(ft::split_datagram(patterned(1921), 20000, 1920)[0]),
+                "final incomplete datagram delivered while filling bytes");
+        const auto full = assembler.statistics();
+        require(full.groups == 65 && full.bytes == 4 * 1024 * 1024 && full.byte_evictions == 0,
+                "assembler could not retain exactly four MiB of fragment payload");
+    };
+
+    ft::DatagramAssembler new_group;
+    fill(new_group);
+    const auto small = ft::split_datagram(patterned(2), 30000, 1);
+    require(!new_group.add(small[0]), "first fragment delivered under byte pressure");
+    require(new_group.statistics().byte_evictions == 1 && new_group.statistics().slot_evictions == 0 &&
+                new_group.statistics().bytes <= ft::DatagramAssembler::MaxBufferedBytes,
+            "byte pressure failed to evict one old group within the hard limit");
+    require(!new_group.add(ft::split_datagram(large, 10000, 65506)[1]),
+            "oldest byte-pressure assembly was retained");
+    require(new_group.add(ft::split_datagram(large, 9999, 65506)[1]) == large,
+            "byte eviction followed datagram ID order instead of creation order");
+    require(new_group.add(small[1]) == patterned(2), "new datagram could not complete after byte eviction");
+
+    ft::DatagramAssembler growing;
+    fill(growing);
+    require(growing.add(ft::split_datagram(large, 10000, 65506)[1]) == large,
+            "oldest current group was evicted while receiving its final fragment");
+    require(growing.statistics().byte_evictions == 1 && growing.statistics().groups == 63 &&
+                growing.statistics().peak_bytes == ft::DatagramAssembler::MaxBufferedBytes,
+            "existing-group growth corrupted byte accounting or exceeded the limit");
+
+    ft::DatagramAssembler multiple;
+    const auto payload = patterned(4097);
+    for (std::uint64_t id = 0; id < 1024; ++id)
+        require(!multiple.add(ft::split_datagram(payload, id, 4096)[0]), "incomplete full-cache datagram delivered");
+    const auto incoming = ft::split_datagram(large, 20000, 65506);
+    require(!multiple.add(incoming[0]), "large first fragment delivered while reclaiming cache");
+    const auto reclaimed = multiple.statistics();
+    require(reclaimed.slot_evictions == 1 && reclaimed.byte_evictions == 15 && reclaimed.groups == 1009 &&
+                reclaimed.bytes == ft::DatagramAssembler::MaxBufferedBytes - 30,
+            "combined slot and byte pressure did not reclaim enough oldest groups");
+    require(multiple.add(incoming[1]) == large, "large datagram could not complete after multiple evictions");
 }
 
 } // namespace
@@ -288,7 +460,11 @@ void
 test_packet()
 {
     test_parse_and_marker();
+    test_window_advertisement();
+    test_maximum_segment_size();
     test_reflection();
     test_ipv4_fragments();
     test_datagram_fragments();
+    test_datagram_slot_pressure();
+    test_datagram_byte_pressure();
 }

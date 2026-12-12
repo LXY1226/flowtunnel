@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.hpp"
 #include <asio.hpp>
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -10,6 +11,10 @@ struct Config
     bool server;
     std::string address;
     Key key;
+    std::uint32_t virtual_ip = 0x0ac80001;
+    std::uint32_t tun_address = 0x0ac80002;
+    std::vector<std::string> lan_interfaces{};
+    std::chrono::seconds udp_path_lifetime{ 60 };
 };
 class Runtime
 {

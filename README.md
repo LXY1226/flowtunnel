@@ -2,10 +2,10 @@
 
 [![Windows CI and Release](https://github.com/LXY1226/flowtunnel/actions/workflows/ci.yml/badge.svg)](https://github.com/LXY1226/flowtunnel/actions/workflows/ci.yml)
 
-Windows IPv4 透明 L4 隧道原型。客户端通过固定地址 `10.200.0.1` 访问服务端本机的 TCP 和 UDP 端口。
+Windows/Linux/rooted Android IPv4 透明 L4 隧道原型。客户端通过虚拟地址访问 Windows 服务端本机的 TCP 和 UDP 端口；默认虚拟地址为 `10.200.0.1`。
 每条 TCP 连接使用独立的原生 TCP 字节流，每个 UDP 五元组使用独立 Fake TCP 会话；两者共用一个服务端 TCP 端口。
 
-## 构建
+## Windows 构建
 
 需要 Windows x64、Visual Studio 2026 C++ 工具链、CMake、PowerShell 和 Python 3（仅本地测试需要 Python）。
 
@@ -17,6 +17,94 @@ Windows IPv4 透明 L4 隧道原型。客户端通过固定地址 `10.200.0.1` �
 验证驱动 Authenticode 签名，以 MSVC/CMake 构建 C++20 程序并执行 CTest，然后生成 `bin\flowtunnel.exe`、`WinDivert.dll` 和 `WinDivert64.sys`。
 TCP 异步 I/O 使用 Asio 1.36.0，配置解析使用 toml++ 3.4.0，加密使用 Windows CNG。依赖版本固定，源码归档校验 SHA-256。
 依赖包和构建输出位于忽略目录，不修改上层 WireGuard 源码。
+
+## Linux 客户端与 LAN 网关
+
+Linux 当前只提供客户端，服务端移植为 TODO。C++20 协议、Asio TCP 转发、分片与 ACK 状态机与 Windows 共用；Linux 密码调用使用 OpenSSL 3，Windows 使用 CNG。
+Linux 应用入口使用 TUN 和内核 TCP 反射，Fake TCP 入站使用 libnetfilter_queue，外层原始 IPv4 发送使用 `IP_HDRINCL`。每条 UDP 会话只隔离自己的四元组，不接管外层原生 TCP。
+
+需要 CMake 3.24 或更新版本、C++20 编译器、OpenSSL 3 开发包、libnetfilter_queue、libmnl、iproute2、iptables、curl 和 unzip。例如 Debian/Ubuntu：
+
+```sh
+sudo apt-get install build-essential cmake libssl-dev libnetfilter-queue-dev libmnl-dev iproute2 iptables curl unzip
+sh scripts/build-linux.sh
+```
+
+输出为 `bin/linux/flowtunnel`；Linux 构建目录为 `build/linux`。构建脚本验证固定 Asio/toml++ 源码归档的 SHA-256，不下载 WinDivert。
+复制 `client.linux.example.toml`，填写现有 Windows 服务端地址和相同密钥。本机模式删除 `lan_interfaces` 或使用空数组：
+
+```toml
+mode = "client"
+endpoint = "myserver.example.com:31828"
+key = "<与 Windows 服务端相同的密钥>"
+virtual_ip = "10.201.0.1"
+tun_address = "10.201.0.2"
+lan_interfaces = []
+```
+
+```sh
+bin/linux/flowtunnel check client.toml
+sudo bin/linux/flowtunnel run client.toml
+```
+
+进程创建独占的 `ft-client`、虚拟地址 `/32` 路由和自身的 Netfilter 链。SIGINT/SIGTERM 关闭队列、TUN 与会话并删除自身规则；不重置全局防火墙或路由。启动需要创建 TUN、管理 Netfilter 和发送原始 IPv4 的权限。
+Linux 从实际出口路径查询 MTU，限制发送分片，并跳过超过本地上限的 MTU 探测。
+返回 LAN 的 UDP 数据报允许内核按出口 MTU 分片，合成回包使用逐报递增的 IPv4 ID。
+
+作为路由器客户端时，填写允许访问隧道的实际 LAN 接口，例如 `lan_interfaces = ["br-lan"]`，并预先启用 `net.ipv4.ip_forward=1`。虚拟地址和 TUN 地址应避开现有 LAN 地址。
+下游设备访问 `10.201.0.1:<服务端目标端口>`，无需安装 FlowTunnel。若设备默认网关就是该路由器，不需另外设置路由；否则应将虚拟地址 `/32` 路由指向运行 FlowTunnel 的路由器。
+只允许配置的 LAN 接口与虚拟地址之间转发，其它涉及 `ft-client` 的转发丢弃；空接口列表为本机模式。
+
+### OpenWrt firewall4
+
+目标固件需提供 C++20 runtime、OpenSSL 3、TUN 和 NFQUEUE。当前实现使用 `iptables-nft -j NFQUEUE` 的 xtables compatibility 路径，需要 `iptables-nft` 和 `iptables-mod-nfqueue`，以及 `libnetfilter-queue`、`libmnl`、`libopenssl`、`libstdcpp`、`kmod-tun`；相关 queue/compat 内核模块由包依赖带入。
+使用目标架构与固件的 SDK 构建；WSL 的 glibc/x86_64 二进制不能作为任意 OpenWrt 固件的通用程序。
+
+fw4 的 zone policy 需要独立配置：其它 nftables base chain 的 DROP 不能被客户端自身的 FORWARD ACCEPT 覆盖。
+配置 `lan_interfaces` 后，可使用专用脚本安装 `ftclient` zone 和双向虚拟地址规则：
+
+```sh
+sh scripts/openwrt-firewall.sh install /etc/flowtunnel/client.toml lan /usr/bin/flowtunnel
+# 删除本脚本管理的规则：
+sh scripts/openwrt-firewall.sh remove /etc/flowtunnel/client.toml lan /usr/bin/flowtunnel
+```
+
+运行该脚本时不要同时在 LuCI/UCI 编辑 firewall。脚本使用独立 staging、检查配置变动并仅管理自己的三个 section；检测到其它变动会返回失败。它不会恢复整份旧防火墙配置。OpenWrt SDK 构建与真实 fw4 设备行为需针对目标固件验证。
+
+## Rooted Android 客户端
+
+Android 客户端是独立 C++ 可执行文件，通过 root 打开 `/dev/tun`，不注册 Android VPN 服务。只提供本机应用客户端；`lan_interfaces` 必须为空，服务端为 TODO。
+系统需要 TUN、NFQUEUE、原始 IPv4 socket、`/system/bin/ip` 和带 NFQUEUE target 的 `iptables`。root domain 的 SELinux 策略也必须允许这些操作；程序不改变 SELinux 模式。
+
+在 Linux x86_64 或 WSL 中构建，支持 Android 9 / API 28 及更新版本：
+
+```sh
+sh scripts/build-android.sh arm64-v8a
+sh scripts/build-android.sh x86_64
+```
+
+构建脚本固定 NDK r30、OpenSSL 3.5.9 和 Netfilter 依赖的源码校验值，并应用限定于 Android 的 UAPI 头文件补丁。OpenSSL、libmnl、libnfnetlink、libnetfilter_queue 和 C++ runtime 静态链接；输出为 `bin/android/<ABI>/flowtunnel`，只动态依赖 Android 的 libc、libm、libdl。
+构建需要 CMake、make、pkg-config、Perl、curl、unzip、tar 和 patch；可通过 `ANDROID_NDK_HOME` 使用相同版本的已有 NDK，通过 `ANDROID_BUILD_DIR` 指定独立构建缓存。
+
+复制 `client.android.example.toml`，填写 Windows 服务端地址和共享密钥，再部署匹配设备 ABI 的程序。例如：
+
+```sh
+adb shell mkdir -p /data/local/tmp/flowtunnel-client
+adb push bin/android/arm64-v8a/flowtunnel /data/local/tmp/flowtunnel-client/flowtunnel
+adb push client.toml /data/local/tmp/flowtunnel-client/client.toml
+adb shell su 0 chown 0:0 /data/local/tmp/flowtunnel-client/flowtunnel /data/local/tmp/flowtunnel-client/client.toml
+adb shell su 0 chmod 700 /data/local/tmp/flowtunnel-client/flowtunnel
+adb shell su 0 chmod 600 /data/local/tmp/flowtunnel-client/client.toml
+adb shell su 0 /data/local/tmp/flowtunnel-client/flowtunnel check /data/local/tmp/flowtunnel-client/client.toml
+adb shell su 0 /data/local/tmp/flowtunnel-client/flowtunnel run /data/local/tmp/flowtunnel-client/client.toml
+```
+
+应用访问配置的 `virtual_ip:<服务端目标端口>`。客户端拥有优先级 9000、仅匹配虚拟地址 `/32` 的规则，以及路由表 51828；启动拒绝已有规则或路由占用这些资源。其它目的地址继续使用 Android 原有路由。
+外层 TCP、UDP 路径查询和原始 Fake TCP socket 设置 `protectedFromVpn`，默认选择物理网络。应用回包通过原始 IPv4 在本机 loopback 交付，避免其它 VPN 对入站接口的隔离。SIGINT/SIGTERM 清理自有规则和 TUN；SIGKILL 不执行规则清理。
+
+Fake TCP 需要网络保留原始 TCP 包头、option 和序号，TCP 终止代理不满足这一条件。MuMu 的 proxy-only NAT 无法作为默认物理 Fake TCP 测试链路；`tests/android_vpn_coexist_e2e.py` 使用官方 WireGuard GoBackend 构建保留原始 IP 包的实验链路，并以普通应用 UID 验证两个数据路径及 loopback 回包。该实验不能代替手机物理网络、SELinux enforcing 和厂商内核的验证。
+默认功能探针检查单会话 0～60000 字节 UDP，以及四会话 32/512/1100/4096 字节并发；`--stress-large-udp` 另行运行四会话 32000/60000 字节突发压力，原始结果单独保存。UDP 不提供零丢包保证，压力结果中的丢包不得解释为通过。
+服务端采用相同源码的新构建才能依据对端 MSS 限制分片和探测；只升级客户端不能改变既有服务端的发送上限。
 
 ## CI 与自动发布
 
@@ -107,6 +195,17 @@ Start-Service FlowTunnel
 TCP 与 Fake TCP 共用 `127.0.0.1:18080`，测试结果、双方日志、进程清理结果写入指定目录，测试密钥配置在结束时清理。
 非管理员运行明确失败，不会将普通 socket 测试报告为 WinDivert 双端通过。
 
+真实包级故障测试需要 Python `cryptography`，用临时测试密钥识别加密控制消息，逐项注入丢包：
+
+```powershell
+python -m pip install -r tests/requirements.txt
+python tests/datagram_wire.py --exe "$PWD/bin/flowtunnel.exe" --results "$PWD/test-results/wire"
+python tests/datagram_rotation.py --exe "$PWD/bin/flowtunnel.exe" --results "$PWD/test-results/rotation"
+python tests/datagram_rotation.py --scenario overlap --exe "$PWD/bin/flowtunnel.exe" --results "$PWD/test-results/overlap"
+```
+
+在管理员终端运行这两项测试；测试仅处理其独立回环端口，配置密钥在结束时清理。
+
 需要重复运行管理员测试时，可一次注册本工作区的固定测试任务：
 
 ```powershell
@@ -122,19 +221,25 @@ TCP 与 Fake TCP 共用 `127.0.0.1:18080`，测试结果、双方日志、进程
 - TCP 透明接入采用 WinDivert 官方 `streamdump` 示例中的入站反射方式，映射保留原始目标端口，并对本地源端口做会话级转换以避免不同目标连接冲突。
 - Fake TCP SYN 使用实验 TCP option 标识，由 WinDivert 在 Windows TCP 协议栈之前识别。该标识仅用于分流；访问目标服务需要通过 PSK 认证。该 option 在 NAT/防火墙中的保留情况需要真实跨机验证。
 - 两种传输均发送固定 HTTP 首包，Host 为 `speedtest.fkcucc.com`；之后使用独立方向的 AES-128-GCM 密钥。HTTP 首包后的内容不是完整 HTTP 会话，实际 ISP QoS 放行效果需要链路测试。
-- HMAC-SHA256 认证握手，HKDF-SHA256 派生会话密钥；计数器和 nonce 按方向独立，UDP 使用 1024 个记录的滑动重放窗口。TCP 在服务端随机挑战后验证客户端的加密确认，才连接目标；UDP 在完整数据报通过新会话认证后才打开目标 socket。PSK 握手没有前向保密。
+- HMAC-SHA256 认证握手，HKDF-SHA256 派生会话密钥；计数器和 nonce 按方向独立，每条 UDP 路径有独立密钥和 1024 个记录的滑动重放窗口。TCP 在服务端随机挑战后验证客户端的加密确认，才连接目标；UDP 在认证提交后打开目标 socket。PSK 握手没有前向保密。
 - UDP 数据无外层可靠重传。握手可重试，数据报分片独立认证；缺片、重叠、超时及超出限额的数据报不交付应用。
-- Fake TCP 对认证过的数据和控制记录延迟确认：累计序列进度达到 16 KiB，或首次待确认记录后经过 10 ms，先到者发送纯 ACK。期间发出的数据或控制包携带 `PSH|ACK`，成功发送后取消待发纯 ACK；纯 ACK 不触发 ACK。认证重复记录按相同策略限频，不重复交付应用。
+- Fake TCP 对认证过的数据和控制记录延迟确认：累计序列进度达到 1 MiB，或首次待确认记录后经过 200 ms，先到者发送纯 ACK。期间发出的数据或控制包携带 `PSH|ACK`，成功发送后取消待发纯 ACK；纯 ACK 不触发 ACK。认证重复记录按相同策略限频，不重复交付应用。
+- Fake TCP 的 SYN 和 SYNACK 携带窗口缩放值 8 与标准 MSS option。MSS 通告接收 TCP 载荷上限，双方按本地 MTU 和对端 MSS 限制分片及路径探测；没有 MSS 的握手仍按本地上限发送。SYN 窗口字段为未缩放的 65,535，后续窗口字段为 4,096，协商缩放后对应精确 1 MiB（1,048,576 字节）。发送与应用交付不等待窗口或 ACK。
 - ACK 表示最高已观察到的序列末端，允许越过丢失片段；乱序不会使它回退。数据发送及应用交付不等待 ACK，没有发送窗口、载荷重传或按序等待。握手可重试且复用原序列范围，不影响后续数据序号。
-- 本地 IPv4 分片先重组，再提取 UDP 载荷；隧道分片重组限制为每会话 64 个未完成数据报、1 MiB，3 秒超时。
-- UDP 初始分片载荷 1100 字节，每 15 秒发送认证过的 1400/1500 字节路径探测；仅确认后提高载荷，下一轮恢复保守基线。探测超时不会触发数据重传。低于保守基线的路径、ICMP 错误反馈及更完整的 DPLPMTUD 黑洞恢复仍需扩展和跨机测试。
-- 正常分片包含 13 字节数据报元数据、24 字节认证加密记录和 40 字节 IPv4/TCP 包头，共 77 字节开销。握手另有 TCP option，未复用旧方案中的 64 字节预算。
-- 每端最多 256 个 Fake TCP 会话；TCP 服务端最多 256 个并发连接。队列和重组空间有上限，UDP 过载时可丢包。活跃 UDP 会话保留原有目标 socket 和端口；双向应用数据空闲两分钟，或两分钟未收到认证过的对端记录时回收。隧道保活和路径探测不刷新应用空闲时间。
+- 客户端最近 5 秒有应用收发时，每秒发送带随机请求编号的认证保活；首个未响应请求持续 3 秒时，更换外层源端口并恢复路径。每条路径的请求与响应独立，旧路径 pong 不会清除新路径的故障状态。首次建连及无可用路径时的应用队列上限为 16 报/1 MiB；UDP 数据不重传。
+- UDP 使用 FTD2 协议。96 字节 hello 包含 OPEN/RESUME、目标端口、128 位逻辑会话 ID、递增路径代数、256 位新随机数和 HMAC。每条新路径独立完成握手，完整 hello 与服务端响应参与密钥派生；同一次握手重传复用其响应和加密 Session。RESUME 要求原逻辑会话仍存活且目标端口一致，无法恢复时明确拒绝。客户端和服务端需要同步更新。
+- 首次建连、主动轮换和故障恢复统一经过 PREPARE/READY、COMMIT/COMMITTED、CONFIRM/CONFIRMED。候选准备期间旧路径持续传输；服务端收到 COMMIT 后改走新路径发送，客户端收到 COMMITTED 后再切换发送，双方在交接期间接收两条路径。显式确认退役许可后，旧路径保留 2 秒接收尾包，注销其捕获规则并发送 TCP RST，再释放自身资源，帮助中间设备清理旧映射。控制消息幂等重试，旧代数的迟到控制不能改变当前路由；确认未完成时不继续叠加定期轮换。
+- 客户端设置 `udp_path_lifetime_seconds` 控制主动轮换周期，默认为 60，允许 1～3600 的整数秒；每条路径采用该值上下约六分之一的随机偏移。只有应用活跃时发起定期轮换，候选准备失败后延迟重试。轮换保留目标 UDP socket、应用来源端口、数据报编号及重组缓存。服务端进程重启或逻辑会话已回收时，无法保留原目标 socket。
+- 本地 IPv4 分片先重组，再提取 UDP 载荷；隧道分片重组每会话最多缓存 1024 个未完成数据报、4 MiB 分片载荷，从首片开始计时，3 秒超时。完整单片数据报直接交付；需要缓存时若槽位或字节额度不足，先淘汰最旧的未完成数据报，保留新到流量。已有数据报追加分片时，字节压力优先淘汰其它未完成组。
+- 重组发生容量淘汰或超时回收时，每会话最多每 10 秒输出一次 `UDP reassembly` 聚合日志，关闭时补报未输出的事件。日志包含对端、目标端口、当前及峰值缓存组数/载荷字节数，以及累计的槽位淘汰、字节淘汰和超时回收数；正常收发不逐包记录这些事件。
+- UDP 首次路径的初始分片载荷上限 1100 字节，进一步限制为本地出口 MTU 减去 77 字节。Windows 查询新出口接口 MTU，Linux/Android 查询新路由 `IP_MTU`。轮换路径各自继承本端旧发送路径的分片大小，并受新出口 MTU 与对端 MSS 限制；PREPARE/READY 分别验证两个方向计划使用的初始包大小。每 15 秒发送认证过的 1400/1500 字节路径探测，仅确认后提高载荷，不周期性回退已确认的分片大小。探测超时不会触发数据重传。中间路径 MTU 降低但本地接口和对端 MSS 未变化时，候选准备可能超时；自动降低继承值、ICMP 错误反馈及完整的 DPLPMTUD 黑洞恢复仍需扩展和跨机测试。
+- 正常分片包含 13 字节数据报元数据、24 字节认证加密记录和 40 字节 IPv4/TCP 包头，共 77 字节开销。握手另有 TCP option。
+- 每端最多 256 个逻辑 UDP 会话、512 条底层路径，每个逻辑会话最多同时持有两条路径；TCP 服务端最多 256 个并发连接。资源不足时延后轮换并保留现有路径。未关联的服务端候选在 5 秒内回收，公开握手重传不能延长其期限。队列和重组空间有上限，UDP 过载时可丢包。双向应用数据空闲两分钟，或两分钟未收到认证过的对端记录时回收逻辑会话；隧道保活和路径探测不刷新应用空闲时间。服务端明确拒绝未知逻辑会话的恢复时，客户端保留失败映射并提示重开应用流，避免同一应用流反复创建目标 socket。
 
 ## 当前边界
 
 仅支持客户端主动访问服务端本机 IPv4 TCP/UDP。ICMP、IPv6、广播、服务端主动连接客户端、保留原始来源 IP、GUI，以及进一步的生产性能优化不在本原型中。
-加密算法使用 Windows CNG 实现；自定义握手、记录格式和 Fake TCP 状态机尚未经过第三方安全审查。
+加密算法在 Windows 使用 CNG，在 Linux/Android 使用 OpenSSL 3；自定义握手、记录格式和 Fake TCP 状态机尚未经过第三方安全审查。
 本地双端通过只能证明当前机器上的数据路径，不能替代两台机器、真实 NAT/防火墙、动态公网 IP 变化及 ISP 链路验证。
 
 ## TCP 31828 远端测试服务

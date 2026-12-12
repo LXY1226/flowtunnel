@@ -1,0 +1,7 @@
+mode = "client"
+endpoint = "myserver.example.com:31828"
+key = "<shared 32-byte key from flowtunnel genkey>"
+udp_path_lifetime_seconds = 60
+virtual_ip = "10.202.0.1"
+tun_address = "10.202.0.2"
+lan_interfaces = []

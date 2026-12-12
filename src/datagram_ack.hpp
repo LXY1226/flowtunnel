@@ -11,8 +11,8 @@ class DatagramAck
 public:
     using Clock = std::chrono::steady_clock;
     using TimePoint = Clock::time_point;
-    static constexpr std::uint32_t ByteThreshold = 16 * 1024;
-    static constexpr auto Delay = std::chrono::milliseconds(10);
+    static constexpr std::uint32_t ByteThreshold = 1024 * 1024;
+    static constexpr auto Delay = std::chrono::milliseconds(200);
 
     explicit DatagramAck(std::uint32_t sequence = 0) : sequence_(sequence), acknowledged_(sequence) {}
 
