@@ -1,4 +1,4 @@
-#include "tunnel.hpp"
+#include "client_cli.hpp"
 
 #include <net/if.h>
 #include <openssl/crypto.h>
@@ -63,9 +63,8 @@ unicast_address(const std::string &text, std::string_view field)
 }
 
 ft::Config
-configuration(const char *path)
+configuration(const toml::table &table)
 {
-    auto table = toml::parse_file(path);
     auto require = [&](std::string_view name) {
         auto value = table[name].value<std::string>();
         if (!value)
@@ -130,7 +129,7 @@ configuration(const char *path)
 }
 
 int
-run_runtime(ft::Config config)
+run_runtime(ft::Config config, bool supervised)
 {
     asio::io_context io;
     ft::Runtime runtime(io, std::move(config));
@@ -139,6 +138,14 @@ run_runtime(ft::Config config)
         if (!error)
             runtime.stop();
     });
+    asio::posix::stream_descriptor control(io);
+    if (supervised)
+    {
+        control.assign(STDIN_FILENO);
+        control.async_wait(asio::posix::stream_descriptor::wait_read, [&](const std::error_code &) {
+            runtime.stop();
+        });
+    }
     runtime.start();
 
     std::mutex failure_mutex;
@@ -196,10 +203,22 @@ main(int argc, char **argv)
             OPENSSL_cleanse(key.data(), key.size());
             return 0;
         }
-        if (argc != 3 || (std::string_view(argv[1]) != "run" && std::string_view(argv[1]) != "check"))
-            throw std::runtime_error("usage: flowtunnel genkey | check <config.toml> | run <config.toml>");
-        auto config = configuration(argv[2]);
-        if (std::string_view(argv[1]) == "check")
+        const std::string_view command = argc > 1 ? argv[1] : "";
+        if (!(argc == 3 && (command == "run" || command == "check" || command == "ping")) &&
+            !(argc == 5 && command == "forward"))
+            throw std::runtime_error(
+                "usage: flowtunnel genkey | check|run|ping <config.toml> | forward <config.toml> <local> <target>");
+        // The Android service keeps stdin open after a NUL-terminated TOML document.
+        const bool supervised = std::string_view(argv[2]) == "-";
+        std::string document;
+        if (supervised && (!std::getline(std::cin, document, '\0') || std::cin.eof()))
+            throw std::runtime_error("incomplete configuration on stdin");
+        auto config = configuration(supervised ? toml::parse(document) : toml::parse_file(argv[2]));
+        if (command == "ping")
+            return ft::run_ping(config);
+        if (command == "forward")
+            return ft::run_forward(config, ft::forward_port(argv[3]), ft::forward_port(argv[4]), supervised);
+        if (command == "check")
         {
             const auto port = std::stoi(config.address.substr(config.address.rfind(':') + 1));
             std::cout << "{\"mode\":\"client\",\"port\":" << port << ",\"virtual_ip\":\""
@@ -207,7 +226,7 @@ main(int argc, char **argv)
                       << config.lan_interfaces.size() << "}\n";
             return 0;
         }
-        return run_runtime(std::move(config));
+        return run_runtime(std::move(config), supervised);
     }
     catch (const std::exception &error)
     {

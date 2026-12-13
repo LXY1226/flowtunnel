@@ -331,7 +331,7 @@ random_bytes(std::span<std::uint8_t> output)
 Bytes
 new_client_hello(const Key &key, Mode mode, std::uint16_t port)
 {
-    if (mode != Stream || port == 0)
+    if (mode != DatagramOverTcp && (mode != Stream || port == 0))
         throw std::runtime_error("invalid transport mode or destination port");
     Bytes hello(HelloSize);
     std::copy_n("FT01", 4, hello.begin());
@@ -351,7 +351,7 @@ verify_client_hello(const Key &key, View hello)
         throw std::runtime_error("protocol authentication failed");
     auto mode = static_cast<Mode>(hello[4]);
     auto port = static_cast<std::uint16_t>((static_cast<std::uint16_t>(hello[6]) << 8) | hello[7]);
-    if (mode != Stream || port == 0 ||
+    if ((mode != DatagramOverTcp && (mode != Stream || port == 0)) ||
         !constant_equal(hello.subspan(40), authenticate(key, "flowtunnel/client-hello/v1", hello.first(40))))
         throw std::runtime_error("protocol authentication failed");
     return { mode, port };

@@ -325,6 +325,77 @@ bridge(const Socket &local, const Socket &remote, const std::shared_ptr<Session>
     close_socket(remote);
 }
 
+using asio::ip::udp;
+constexpr std::size_t MaxDatagram = 65507;
+
+asio::awaitable<void>
+serve_datagrams(DatagramStream stream, std::uint16_t port)
+{
+    auto executor = co_await asio::this_coro::executor;
+    udp::socket target(executor);
+    if (port)
+        target.connect(udp::endpoint(asio::ip::address_v4::loopback(), port));
+    stream.socket->set_option(tcp::no_delay(true));
+    Deadline setup(executor, stream.socket);
+    const std::array<std::uint8_t, 1> ready{ ServerReady };
+    co_await write_record(stream.socket, stream.session, ready);
+    if (!port)
+    {
+        // Port zero is a single authenticated echo, never a forwarding destination.
+        auto probe = co_await receive_datagram(stream);
+        if (probe.size() != 16)
+            throw std::runtime_error("invalid ping payload");
+        co_await send_datagram(stream, probe);
+        co_return;
+    }
+    setup.cancel();
+
+    using namespace asio::experimental;
+    using Clock = std::chrono::steady_clock;
+    auto activity = Clock::now();
+    auto outgoing = [&]() -> asio::awaitable<void> {
+        for (;;)
+        {
+            auto data = co_await receive_datagram(stream);
+            co_await target.async_send(asio::buffer(data), use_awaitable);
+            activity = Clock::now();
+        }
+    };
+    auto incoming = [&]() -> asio::awaitable<void> {
+        Bytes buffer(MaxDatagram);
+        for (;;)
+        {
+            auto size = co_await target.async_receive(asio::buffer(buffer), use_awaitable);
+            co_await send_datagram(stream, std::span(buffer).first(size));
+            activity = Clock::now();
+        }
+    };
+    auto idle = [&]() -> asio::awaitable<void> {
+        asio::steady_timer timer(executor);
+        while (Clock::now() < activity + std::chrono::seconds(150))
+        {
+            timer.expires_at(activity + std::chrono::seconds(150));
+            co_await timer.async_wait(use_awaitable);
+        }
+    };
+    auto [order, sent, received, timeout] = co_await make_parallel_group(
+        asio::co_spawn(executor, outgoing(), asio::deferred),
+        asio::co_spawn(executor, incoming(), asio::deferred),
+        asio::co_spawn(executor, idle(), asio::deferred))
+        .async_wait(wait_for_one(), asio::deferred);
+    const std::array failures{ sent, received, timeout };
+    if (auto failure = failures[order[0]])
+        try
+        {
+            std::rethrow_exception(failure);
+        }
+        catch (const asio::system_error &error)
+        {
+            if (error.code() != asio::error::eof)
+                throw;
+        }
+}
+
 asio::awaitable<void>
 serve_connection(Socket local, Key key, std::uint16_t listen_port)
 {
@@ -340,7 +411,7 @@ serve_connection(Socket local, Key key, std::uint16_t listen_port)
         co_await asio::async_read(*local, asio::buffer(hello), use_awaitable);
         phase = "authenticate_hello";
         auto info = verify_client_hello(key, hello);
-        if (info.mode != Stream || info.port == listen_port)
+        if (info.mode == Stream && info.port == listen_port)
             throw std::runtime_error("invalid TCP forwarding destination");
         target_port = info.port;
         auto accepted = accept_client_hello(key, hello);
@@ -349,6 +420,13 @@ serve_connection(Socket local, Key key, std::uint16_t listen_port)
         phase = "read_client_finished";
         co_await read_confirmation(local, accepted.session, ClientFinished);
         handshake_deadline.cancel();
+        if (info.mode == DatagramOverTcp)
+        {
+            phase = "datagram_over_tcp";
+            DatagramStream stream{ local, accepted.session };
+            co_await serve_datagrams(std::move(stream), info.port);
+            co_return;
+        }
         auto remote = std::make_shared<tcp::socket>(executor);
         Deadline connect_deadline(executor, remote);
         phase = "connect_target";
@@ -374,11 +452,10 @@ serve_connection(Socket local, Key key, std::uint16_t listen_port)
     }
 }
 
-asio::awaitable<void>
-relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_t port)
+asio::awaitable<DatagramStream>
+connect_tunnel(std::string endpoint, Key key, Mode mode, std::uint16_t port, bool protect, std::uint16_t local_port)
 {
     auto executor = co_await asio::this_coro::executor;
-    auto local = std::make_shared<tcp::socket>(std::move(socket));
     auto remote = std::make_shared<tcp::socket>(executor);
     auto resolver = std::make_shared<tcp::resolver>(executor);
     Deadline deadline(executor, remote, resolver);
@@ -392,14 +469,19 @@ relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_
         auto destinations = co_await resolver->async_resolve(
             tcp::v4(), endpoint.substr(0, split), endpoint.substr(split + 1), use_awaitable);
         phase = "connect_tunnel";
-#ifdef __ANDROID__
         asio::error_code connect_error = asio::error::host_not_found;
         for (const auto &destination : destinations)
         {
             if (deadline.expired())
                 throw std::system_error(asio::error::timed_out);
+            if (!protect && destination.endpoint().port() == local_port &&
+                destination.endpoint().address() == asio::ip::address_v4::loopback())
+                throw std::runtime_error("endpoint loops back to the local forwarder");
             remote->open(tcp::v4());
-            protect_transport_socket(remote->native_handle());
+#ifdef __ANDROID__
+            if (protect)
+                protect_transport_socket(remote->native_handle());
+#endif
             co_await remote->async_connect(destination.endpoint(), asio::redirect_error(use_awaitable, connect_error));
             if (!connect_error)
                 break;
@@ -409,10 +491,9 @@ relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_
         }
         if (connect_error)
             throw std::system_error(connect_error);
-#else
-        co_await asio::async_connect(*remote, destinations, use_awaitable);
-#endif
-        auto hello = new_client_hello(key, Stream, port);
+        if (mode == DatagramOverTcp)
+            remote->set_option(tcp::no_delay(true));
+        auto hello = new_client_hello(key, mode, port);
         phase = "write_hello";
         co_await write_handshake(remote, RequestPrefix, hello);
         phase = "read_challenge";
@@ -425,18 +506,23 @@ relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_
         co_await write_record(remote, session, finished);
         phase = "read_server_ready";
         co_await read_confirmation(remote, session, ServerReady);
-        deadline.cancel();
-        phase = "bridge";
-        co_await bridge(local, remote, session);
+        co_return DatagramStream{ remote, session };
     }
     catch (...)
     {
-        close_socket(local);
         close_socket(remote);
         auto age = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started);
         std::throw_with_nested(
             std::runtime_error("phase=" + std::string(phase) + " age_ms=" + std::to_string(age.count())));
     }
+}
+
+asio::awaitable<void>
+relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_t port, bool protect)
+{
+    auto local = std::make_shared<tcp::socket>(std::move(socket));
+    auto tunnel = co_await connect_tunnel(std::move(endpoint), key, Stream, port, protect, local->local_endpoint().port());
+    co_await bridge(local, tunnel.socket, tunnel.session);
 }
 
 struct ServerState
@@ -519,12 +605,73 @@ serve_stream(tcp::acceptor &listener, Key key)
 }
 
 asio::awaitable<void>
-relay_stream(tcp::socket local, std::string endpoint, Key key, std::uint16_t port)
+relay_stream(tcp::socket local, std::string endpoint, Key key, std::uint16_t port, bool protect)
 {
     auto executor = co_await asio::this_coro::executor;
     auto &io = static_cast<asio::io_context &>(executor.context());
     co_await asio::co_spawn(
-        asio::make_strand(io), relay_connection(std::move(local), std::move(endpoint), key, port), use_awaitable);
+        asio::make_strand(io), relay_connection(std::move(local), std::move(endpoint), key, port, protect), use_awaitable);
+}
+
+asio::awaitable<DatagramStream>
+connect_datagram(std::string endpoint, Key key, std::uint16_t port, std::uint16_t local_port)
+{
+    return connect_tunnel(std::move(endpoint), key, DatagramOverTcp, port, false, local_port);
+}
+
+asio::awaitable<void>
+send_datagram(DatagramStream &stream, std::span<const std::uint8_t> payload)
+{
+    if (payload.size() > MaxDatagram)
+        throw std::runtime_error("oversized IPv4 datagram");
+    Bytes frame(payload.size() + 1);
+    frame[0] = DataRecord;
+    std::copy(payload.begin(), payload.end(), frame.begin() + 1);
+    co_await write_record(stream.socket, stream.session, frame);
+}
+
+asio::awaitable<Bytes>
+receive_datagram(DatagramStream &stream)
+{
+    std::array<std::uint8_t, 4> header{};
+    co_await asio::async_read(*stream.socket, asio::buffer(header), use_awaitable);
+    auto size = load_size(header);
+    if (size < RecordOverhead + 1 || size > RecordOverhead + 1 + MaxDatagram)
+        throw std::runtime_error("invalid datagram record size");
+    Bytes record(size);
+    co_await asio::async_read(*stream.socket, asio::buffer(record), use_awaitable);
+    if (load_counter(record) != stream.expected)
+        throw std::runtime_error("nonconsecutive datagram record");
+    auto frame = stream.session->open(record);
+    if (frame[0] != DataRecord)
+        throw std::runtime_error("invalid datagram record type");
+    ++stream.expected;
+    frame.erase(frame.begin());
+    co_return frame;
+}
+
+asio::awaitable<PingResult>
+ping(std::string endpoint, Key key)
+{
+    auto stream = co_await connect_datagram(std::move(endpoint), key, 0, 0);
+    Deadline deadline(co_await asio::this_coro::executor, stream.socket);
+    Bytes nonce(16);
+    random_bytes(nonce);
+    const auto start = std::chrono::steady_clock::now();
+    co_await send_datagram(stream, nonce);
+    auto reply = co_await receive_datagram(stream);
+    auto elapsed = std::chrono::steady_clock::now() - start;
+    if (reply != nonce)
+        throw std::runtime_error("incorrect ping response");
+    unsigned mtu = 0;
+#ifdef _WIN32
+    int length = sizeof(mtu);
+#else
+    socklen_t length = sizeof(mtu);
+#endif
+    if (::getsockopt(stream.socket->native_handle(), IPPROTO_IP, IP_MTU, reinterpret_cast<char *>(&mtu), &length) != 0)
+        mtu = 0;
+    co_return PingResult{ std::chrono::duration<double, std::milli>(elapsed).count(), mtu };
 }
 
 } // namespace ft

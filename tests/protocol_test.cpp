@@ -129,8 +129,16 @@ void
 handshake_rejects_malformed_input()
 {
     const auto psk = key(0x41);
-    for (const auto value : { 0, 2, 3, 255 })
+    for (const auto value : { 0, 2, 4, 255 })
         reject([&] { ft::new_client_hello(psk, static_cast<ft::Mode>(value), 22); }, "invalid transport mode accepted");
+    for (const std::uint16_t port : std::array<std::uint16_t, 2>{ 0, 53 })
+    {
+        auto request = ft::new_client_hello(psk, ft::DatagramOverTcp, port);
+        const auto info = ft::verify_client_hello(psk, request);
+        require(info.mode == ft::DatagramOverTcp && info.port == port, "incorrect UDP-over-TCP hello");
+        request[4] = ft::Stream;
+        reject([&] { ft::verify_client_hello(psk, request); }, "unauthenticated transport mode change accepted");
+    }
     reject([&] { ft::new_client_hello(psk, ft::Mode::Stream, 0); }, "destination port zero accepted");
     const auto hello = ft::new_client_hello(psk, ft::Mode::Stream, 22);
     auto extended_hello = hello;

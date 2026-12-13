@@ -17,7 +17,7 @@ void random_bytes(std::span<std::uint8_t> output);
 enum Mode : std::uint8_t
 {
     Stream = 1,
-    Datagram = 2
+    DatagramOverTcp = 3
 };
 enum class DatagramOperation : std::uint8_t
 {

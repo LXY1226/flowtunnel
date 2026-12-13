@@ -1,4 +1,4 @@
-#include "tunnel.hpp"
+#include "client_cli.hpp"
 #include "service.hpp"
 #include <windows.h>
 #include <bcrypt.h>
@@ -231,11 +231,17 @@ wmain(int argc, wchar_t **argv)
                 },
                 request_stop);
         }
-        if (argc != 3 || (std::wstring_view(argv[1]) != L"run" && std::wstring_view(argv[1]) != L"check"))
+        const std::wstring_view command = argc > 1 ? argv[1] : L"";
+        if (!(argc == 3 && (command == L"run" || command == L"check" || command == L"ping")) &&
+            !(argc == 5 && command == L"forward"))
             throw std::runtime_error(
-                "usage: flowtunnel genkey | check <config.toml> | run <config.toml> | service <service-name> <config.toml> <log-directory>");
+                "usage: flowtunnel genkey | check|run|ping <config.toml> | forward <config.toml> <local> <target> | service <service-name> <config.toml> <log-directory>");
         auto config = configuration(argv[2]);
-        if (std::wstring_view(argv[1]) == L"check")
+        if (command == L"ping")
+            return ft::run_ping(config);
+        if (command == L"forward")
+            return ft::run_forward(config, ft::forward_port(argv[3]), ft::forward_port(argv[4]));
+        if (command == L"check")
         {
             const auto port = std::stoi(config.address.substr(config.address.rfind(':') + 1));
             std::cout << "{\"mode\":\"" << (config.server ? "server" : "client") << "\",\"port\":" << port << "}\n";

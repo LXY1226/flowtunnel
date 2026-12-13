@@ -1,10 +1,13 @@
 #include "stream.hpp"
+#include "forward.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <exception>
 #include <future>
+#include <iostream>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -15,6 +18,7 @@ namespace {
 
 using asio::use_awaitable;
 using asio::ip::tcp;
+using asio::ip::udp;
 using Acceptor = std::shared_ptr<tcp::acceptor>;
 
 void
@@ -513,11 +517,131 @@ socket_fault_retains_stage_and_both_directions(bool reset)
     result(mock);
 }
 
+asio::awaitable<void>
+echo_streams(tcp::acceptor &target)
+{
+    for (;;)
+    {
+        auto socket = co_await target.async_accept(use_awaitable);
+        asio::co_spawn(target.get_executor(), echo(std::move(socket)), asio::detached);
+    }
+}
+
+asio::awaitable<void>
+echo_packets(udp::socket &target)
+{
+    ft::Bytes data(65507);
+    udp::endpoint source;
+    for (;;)
+    {
+        auto size = co_await target.async_receive_from(asio::buffer(data), source, use_awaitable);
+        co_await target.async_send_to(asio::buffer(data, size), source, use_awaitable);
+    }
+}
+
+struct Loopback
+{
+    asio::io_context io;
+    tcp::acceptor server{ io, tcp::endpoint(asio::ip::address_v4::loopback(), 0) };
+    tcp::acceptor target{ io, tcp::endpoint(asio::ip::address_v4::loopback(), 0) };
+    udp::socket packets{ io, udp::endpoint(asio::ip::address_v4::loopback(), target.local_endpoint().port()) };
+    ft::Key key{};
+
+    Loopback()
+    {
+        ft::random_bytes(key);
+        auto check = [](std::exception_ptr error) {
+            if (error)
+                std::rethrow_exception(error);
+        };
+        asio::co_spawn(io, ft::serve_stream(server, key), check);
+        asio::co_spawn(io, echo_streams(target), check);
+        asio::co_spawn(io, echo_packets(packets), check);
+    }
+};
+
+asio::awaitable<void>
+check_forward(Loopback &test)
+{
+    const auto endpoint = "127.0.0.1:" + std::to_string(test.server.local_endpoint().port());
+    const auto probe = co_await ft::ping(endpoint, test.key);
+    require(probe.rtt_ms >= 0 && probe.rtt_ms < 10000, "invalid ping RTT");
+    require(probe.mtu == 0 || probe.mtu >= 68, "invalid IPv4 MTU");
+    auto wrong = test.key;
+    wrong.front() ^= 1;
+    bool rejected = false;
+    try
+    {
+        co_await ft::ping(endpoint, wrong);
+    }
+    catch (const std::exception &)
+    {
+        rejected = true;
+    }
+    require(rejected, "ping succeeded with an incorrect key");
+
+    const auto loopback = asio::ip::address_v4::loopback();
+    const auto local = tcp::acceptor(test.io, tcp::endpoint(loopback, 0)).local_endpoint();
+    ft::start_forward(test.io, endpoint, test.key, local.port(), test.target.local_endpoint().port());
+    const ft::Bytes stream(90000, 0x72);
+    auto reply = co_await application(local, stream);
+    require(reply == stream, "TCP port forward corrupted the reply");
+
+    udp::socket first(test.io, udp::v4());
+    udp::socket second(test.io, udp::v4());
+    first.connect(udp::endpoint(loopback, local.port()));
+    second.connect(udp::endpoint(loopback, local.port()));
+    const std::array<ft::Bytes, 3> packets{ ft::Bytes{ 0x31 }, ft::Bytes{}, ft::Bytes(4096, 0x53) };
+    for (const auto &packet : packets)
+        co_await first.async_send(asio::buffer(packet), use_awaitable);
+    const ft::Bytes other{ 0x74, 0x22 };
+    co_await second.async_send(asio::buffer(other), use_awaitable);
+    ft::Bytes data(65507);
+    auto size = co_await second.async_receive(asio::buffer(data), use_awaitable);
+    require(size == other.size() && std::equal(other.begin(), other.end(), data.begin()),
+            "UDP reply delivered to the wrong source");
+    for (const auto &packet : packets)
+    {
+        size = co_await first.async_receive(asio::buffer(data), use_awaitable);
+        require(size == packet.size() && std::equal(packet.begin(), packet.end(), data.begin()),
+                "UDP-over-TCP lost packet boundaries or changed the payload");
+    }
+}
+
+void
+ping_and_forward()
+{
+    Loopback test;
+    bool done = false;
+    asio::co_spawn(test.io, check_forward(test), [&](std::exception_ptr error) {
+        if (error)
+            std::rethrow_exception(error);
+        done = true;
+        test.io.stop();
+    });
+    test.io.run_for(std::chrono::seconds(10));
+    require(done, "ping or unprivileged TCP/UDP forward timed out");
+}
+
 } // namespace
+
+void
+serve_loopback()
+{
+    Loopback test;
+    std::cout << "{\"port\":" << test.server.local_endpoint().port()
+              << ",\"target\":" << test.target.local_endpoint().port() << ",\"key_hex\":\"";
+    constexpr char hex[] = "0123456789abcdef";
+    for (auto byte : test.key)
+        std::cout << hex[byte >> 4] << hex[byte & 15];
+    std::cout << "\"}" << std::endl;
+    test.io.run();
+}
 
 void
 test_stream()
 {
+    ping_and_forward();
     concurrent_half_close();
     unauthenticated_client_cannot_reach_target();
     replayed_hello_cannot_reach_target();
