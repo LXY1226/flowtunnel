@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+import errno
 from contextlib import contextmanager
 import json
 from pathlib import Path
@@ -118,6 +119,21 @@ def exercise(lines, local, target):
             expect(both, both, {"udp-over-tcp": datagram})
 
 
+def available_port():
+    for attempt in range(16):
+        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
+            tcp.bind((HOST, 0))
+            local = tcp.getsockname()[1]
+            try:
+                udp.bind((HOST, local))
+                return local
+            except OSError as error:
+                if attempt == 15 or error.errno not in (
+                    errno.EADDRINUSE, errno.EACCES, getattr(errno, "WSAEACCES", errno.EACCES)
+                ):
+                    raise
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", type=Path, required=True)
@@ -128,10 +144,7 @@ def main():
         key = base64.b64encode(bytes.fromhex(info["key_hex"])).decode("ascii")
         config = Path(directory) / "client.toml"
         config.write_text(f'mode = "client"\nendpoint = "{HOST}:{info["port"]}"\nkey = "{key}"\n', encoding="ascii")
-        with socket.socket() as tcp, socket.socket(type=socket.SOCK_DGRAM) as udp:
-            tcp.bind((HOST, 0))
-            local = tcp.getsockname()[1]
-            udp.bind((HOST, local))
+        local = available_port()
         target = info["target"]
         with running([args.exe.resolve(), "forward", config, str(local), str(target), "--debug"]) as client:
             exercise(client, local, target)

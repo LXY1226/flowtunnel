@@ -539,12 +539,28 @@ echo_packets(udp::socket &target)
     }
 }
 
+tcp::acceptor
+dual_listener(asio::io_context &io, udp::socket &packets)
+{
+    // The OS assigns ephemeral ports independently for TCP and UDP.
+    for (int attempt = 0;; ++attempt)
+    {
+        tcp::acceptor listener(io, tcp::endpoint(asio::ip::address_v4::loopback(), 0), false);
+        asio::error_code error;
+        packets.bind(udp::endpoint(asio::ip::address_v4::loopback(), listener.local_endpoint().port()), error);
+        if (!error)
+            return listener;
+        if (attempt >= 15 || (error != asio::error::address_in_use && error != asio::error::access_denied))
+            throw asio::system_error(error);
+    }
+}
+
 struct Loopback
 {
     asio::io_context io;
     tcp::acceptor server{ io, tcp::endpoint(asio::ip::address_v4::loopback(), 0) };
-    tcp::acceptor target{ io, tcp::endpoint(asio::ip::address_v4::loopback(), 0) };
-    udp::socket packets{ io, udp::endpoint(asio::ip::address_v4::loopback(), target.local_endpoint().port()) };
+    udp::socket packets{ io, udp::v4() };
+    tcp::acceptor target = dual_listener(io, packets);
     ft::Key key{};
 
     Loopback()
@@ -581,7 +597,9 @@ check_forward(Loopback &test)
     require(rejected, "ping succeeded with an incorrect key");
 
     const auto loopback = asio::ip::address_v4::loopback();
-    const auto local = tcp::acceptor(test.io, tcp::endpoint(loopback, 0)).local_endpoint();
+    udp::socket reservation(test.io, udp::v4());
+    const auto local = dual_listener(test.io, reservation).local_endpoint();
+    reservation.close();
     ft::start_forward(test.io, endpoint, test.key, local.port(), test.target.local_endpoint().port());
     const ft::Bytes stream(90000, 0x72);
     auto reply = co_await application(local, stream);

@@ -382,7 +382,7 @@ class Fixture:
         self.socket.bind(("127.0.0.1", 0))
         self.socket.settimeout(0.1)
         self.port = self.socket.getsockname()[1]
-        self.lock = threading.Lock()
+        self.arrival = threading.Condition()
         self.received: list[dict] = []
         self.errors: list[str] = []
         self.stop = threading.Event()
@@ -408,8 +408,9 @@ class Fixture:
                     continue
                 received = time.perf_counter()
                 sequence = self.decode(raw)
-                with self.lock:
+                with self.arrival:
                     self.received.append({"sequence": sequence, "time": received, "size": len(raw), "peer": list(peer)})
+                    self.arrival.notify()
                 if self.echo:
                     self.socket.sendto(raw, peer)
         except OSError as error:
@@ -419,8 +420,12 @@ class Fixture:
             self.errors.append(f"{type(error).__name__}: {error}")
 
     def rows(self) -> list[dict]:
-        with self.lock:
+        with self.arrival:
             return [dict(row) for row in self.received]
+
+    def wait_received(self, count: int) -> bool:
+        with self.arrival:
+            return self.arrival.wait_for(lambda: len(self.received) >= count, timeout=3)
 
     def close(self) -> dict:
         self.stop.set()
@@ -640,8 +645,9 @@ def main() -> int:
             since = time.perf_counter()
             for sequence in range(1, 19):
                 send(fixture, application, sequence, 60000)
-                wait_until(lambda: len(fixture.rows()) >= sequence + 1,
-                           "MiB burst datagram did not reach the target")
+                # Polling sleeps between packets consume the byte-trigger measurement window.
+                require(fixture.wait_received(sequence + 1), "MiB burst datagram did not reach the target")
+                healthy()
             require([row["sequence"] for row in fixture.rows()] == list(range(19)),
                     "MiB burst changed UDP datagram content or order")
 
