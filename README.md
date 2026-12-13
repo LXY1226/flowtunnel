@@ -1,9 +1,29 @@
 # FlowTunnel
 
-[![Windows CI and Release](https://github.com/LXY1226/flowtunnel/actions/workflows/ci.yml/badge.svg)](https://github.com/LXY1226/flowtunnel/actions/workflows/ci.yml)
+[![CI and Release](https://github.com/LXY1226/flowtunnel/actions/workflows/ci.yml/badge.svg)](https://github.com/LXY1226/flowtunnel/actions/workflows/ci.yml)
 
-Windows/Linux/rooted Android IPv4 透明 L4 隧道原型。客户端通过虚拟地址访问 Windows 服务端本机的 TCP 和 UDP 端口；默认虚拟地址为 `10.200.0.1`。
-每条 TCP 连接使用独立的原生 TCP 字节流，每个 UDP 五元组使用独立 Fake TCP 会话；两者共用一个服务端 TCP 端口。
+FlowTunnel 将 Windows 服务端本机的 TCP 和 UDP 服务提供给 Windows、Linux 和 Android 客户端。透明模式使用虚拟 IPv4 地址，默认 `10.200.0.1`，每个 UDP 五元组使用独立 Fake TCP 会话。免特权模式通过本机端口映射提供 TCP 和 UDP over TCP。两种模式共用一个服务端 TCP 监听端口。
+
+## Ping 与免特权端口转发
+
+先更新服务端，在客户端使用现有客户端 TOML。Windows 使用 `bin\flowtunnel.exe`，Linux 使用 `bin/linux/flowtunnel`，Android 也可直接使用应用。
+
+```sh
+flowtunnel ping client.toml
+flowtunnel forward client.toml 18080 8080
+```
+
+`ping` 可独立运行。完成认证和密钥协商后，客户端发送携带随机数的加密数据报并校验回显。成功输出一行 JSON，失败以非零状态退出。握手和回显各有 5 秒期限。
+
+- `rtt_ms` 是单次应用层往返耗时，单位毫秒，不含 DNS、连接和握手。
+- `mtu` 是已连接 IPv4 TCP socket 的内核 `IP_MTU`，单位字节，查询失败为 `null`。该值只反映本机内核已知的路径，可能受回环、代理或 VPN 影响，不能用作 UDP 报文上限。
+- `transport` 描述探测使用的传输。目前为 `udp-over-tcp`，探测走独立连接，不检查目标应用、透明模式的 Fake TCP 路径或特定业务流。
+
+`forward` 同时监听 `127.0.0.1:18080` 的 TCP 和 UDP，分别转到服务端 `127.0.0.1:8080` 上的相应协议。示例端口可替换。无需虚拟网卡或修改路由，应用需能指定访问地址。**本机其他应用也能访问监听端口**，请只映射可信服务。按 Ctrl+C 结束。
+
+免特权模式是显式选择的备用路径，已建立的透明模式会话不会自动切换。监听成功仅说明本地转发已启动，首次业务流量到来时才连接服务端。每条 TCP 连接独立转发，每个本地 UDP 来源使用独立的加密 TCP 连接。保留数据报边界和空包，最大 65507 字节。TCP 重传可能造成队头阻塞。客户端最多接收 128 个并发 TCP 连接和 64 个 UDP 来源，每个来源最多排队 64 包或 512 KiB，超过上限丢弃新包。双向空闲时客户端 120 秒、服务端 150 秒后回收 UDP 转发会话。
+
+FT01 握手的模式字段受认证保护。模式 1 是 TCP 字节流，模式 3 每个加密 Data 记录携带一个 UDP 数据报，沿用严格递增的记录序号。模式 3 的端口 0 仅用于单次 16 字节回显，不打开目标 socket。所有操作都需要通过双向握手确认。
 
 ## Windows 构建
 
@@ -71,10 +91,10 @@ sh scripts/openwrt-firewall.sh remove /etc/flowtunnel/client.toml lan /usr/bin/f
 
 运行该脚本时不要同时在 LuCI/UCI 编辑 firewall。脚本使用独立 staging、检查配置变动并仅管理自己的三个 section；检测到其它变动会返回失败。它不会恢复整份旧防火墙配置。OpenWrt SDK 构建与真实 fw4 设备行为需针对目标固件验证。
 
-## Rooted Android 客户端
+## Android 客户端
 
-Android 客户端是独立 C++ 可执行文件，通过 root 打开 `/dev/tun`，不注册 Android VPN 服务。只提供本机应用客户端；`lan_interfaces` 必须为空，服务端为 TODO。
-系统需要 TUN、NFQUEUE、原始 IPv4 socket、`/system/bin/ip` 和带 NFQUEUE target 的 `iptables`。root domain 的 SELinux 策略也必须允许这些操作；程序不改变 SELinux 模式。
+Android 客户端使用独立 C++ 可执行文件，不注册 Android VPN 服务。默认端口转发和 Ping 无需 Root。仅支持本机客户端，`lan_interfaces` 必须为空。
+透明模式通过 Root 打开 `/dev/tun`，系统需要 TUN、NFQUEUE、原始 IPv4 socket、`/system/bin/ip` 和带 NFQUEUE target 的 `iptables`。Root domain 的 SELinux 策略也必须允许这些操作。
 
 在 Linux x86_64 或 WSL 中构建，支持 Android 9 / API 28 及更新版本：
 
@@ -85,6 +105,24 @@ sh scripts/build-android.sh x86_64
 
 构建脚本固定 NDK r30、OpenSSL 3.5.9 和 Netfilter 依赖的源码校验值，并应用限定于 Android 的 UAPI 头文件补丁。OpenSSL、libmnl、libnfnetlink、libnetfilter_queue 和 C++ runtime 静态链接；输出为 `bin/android/<ABI>/flowtunnel`，只动态依赖 Android 的 libc、libm、libdl。
 构建需要 CMake、make、pkg-config、Perl、curl、unzip、tar 和 patch；可通过 `ANDROID_NDK_HOME` 使用相同版本的已有 NDK，通过 `ANDROID_BUILD_DIR` 指定独立构建缓存。
+
+### Android 应用
+
+在 WSL 中生成上述两个 ABI 的客户端后，在 Windows 使用 PowerShell 7.3+、JDK 11（设置 `JAVA_HOME`）、Android SDK Platform 36.1 和 Build Tools 36.1.0 打包。脚本读取 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT`，默认使用用户目录下的 `AppData\Local\Android\Sdk`。
+
+```powershell
+pwsh -File scripts/build-apk.ps1
+adb install -r bin/flowtunnel-debug.apk
+python tests/android_package_test.py
+```
+
+调试签名保存在 `build/apk/debug.keystore`，仅用于本地测试。包内同时包含 arm64-v8a 和 x86_64 客户端。测试从已安装的 APK 读取对应架构的程序，检查标准输入配置解析，不需要 Root。
+
+点击 **＋** 添加隧道，填写服务端端点和共享密钥。默认选择免 Root 端口映射，填写本机端口和服务端目标端口。需要虚拟地址时打开 **Root 透明隧道** 并填写地址。允许保存多个配置，应用同时仅运行一个。点名称进入详情页，可复制地址或点击 **Ping**。前台通知支持断开。
+
+配置名称保存在应用私有存储中，其他字段通过 Android Keystore 中的 AES-GCM 密钥加密。前台服务通过标准输入向 `forward -` 或 `run -` 传递以 NUL 结尾的 TOML，随后保持管道打开。断开或应用进程退出导致管道关闭时，客户端请求停止。透明模式依赖 Root 管理器支持 `su -c` 并传递标准输入和 EOF。
+
+### Android 命令行部署
 
 复制 `client.android.example.toml`，填写 Windows 服务端地址和共享密钥，再部署匹配设备 ABI 的程序。例如：
 
@@ -108,7 +146,11 @@ Fake TCP 需要网络保留原始 TCP 包头、option 和序号，TCP 终止代�
 
 ## CI 与自动发布
 
-每次分支推送、针对 `main` 的 PR 和手动触发都会在 GitHub 托管的 Windows x64 / VS 2026 环境中构建，运行原生 CTest 和 WinDivert 双端测试，然后上传 ZIP 与 SHA-256 校验文件。测试失败会阻止打包和发布，测试日志保留 14 天。
+每次分支推送、针对 `main` 的 PR 和手动触发都会构建以下产物，最终安装包与 SHA-256 校验文件保留 14 天。
+
+- Windows x64 ZIP。使用 VS 2026，运行原生 CTest、WinDivert 双端、数据报协议和路径轮换测试。
+- Linux x86_64 tar.gz。在 Ubuntu 24.04 构建并运行原生 CTest。
+- Android 通用调试 APK。分别编译 arm64-v8a、x86_64 客户端，合并打包并验证签名，在 Android 15 x86_64 模拟器安装、启动并测试配置管道。CI 每次生成临时调试签名，跨构建安装时可能需要卸载旧应用，会清除本机配置。
 
 发布新版本时推送版本标签：
 
@@ -117,9 +159,9 @@ git tag -a v0.1.0 -m "FlowTunnel v0.1.0"
 git push origin v0.1.0
 ```
 
-标签需采用 `vX.Y.Z` 或 `vX.Y.Z-rc.1` 等格式。标签对应的构建和测试全部通过后，工作流自动创建 GitHub Release，上传 `flowtunnel-<版本>-windows-x64.zip` 和 `.zip.sha256`。`v0.x.y` 及带预发布后缀的标签标记为预发布；正式版本标签从 `v1.0.0` 开始。
+标签需采用 `vX.Y.Z` 或 `vX.Y.Z-rc.1` 等格式。全部平台测试通过后，工作流核对 SHA-256，创建 GitHub Release 并上传上述三种产物和校验文件。`v0.x.y` 及带预发布后缀的标签标记为预发布，正式版本标签从 `v1.0.0` 开始。
 
-发布包包含可执行文件、WinDivert DLL/驱动、客户端启动器、服务安装与删除脚本、两端示例配置及第三方许可证。下载后按包内 `README.txt` 填写地址和生成的共享密钥。构建使用默认 `GITHUB_TOKEN`，发布 job 单独申请 `contents: write`，不需要额外配置 PAT。
+Windows 发布包包含可执行文件、WinDivert DLL/驱动、客户端启动器、服务安装与删除脚本、两端示例配置及第三方许可证。下载后按包内 `README.txt` 填写地址和生成的共享密钥。构建使用默认 `GITHUB_TOKEN`，发布 job 单独申请 `contents: write`，不需要额外配置 PAT。
 
 也可在本地构建通过后打包：
 

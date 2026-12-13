@@ -1,4 +1,4 @@
-name: Windows CI and Release
+name: CI and Release
 
 on:
   push:
@@ -15,16 +15,17 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
+env:
+  BUILD_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
+
 jobs:
-  build:
+  windows:
     name: Build, test and package Windows x64
     runs-on: windows-2025-vs2026
     timeout-minutes: 20
     defaults:
       run:
         shell: pwsh
-    env:
-      BUILD_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -87,19 +88,127 @@ jobs:
           compression-level: 0
           retention-days: 14
 
+  linux:
+    name: Build, test and package Linux x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and run native tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libssl-dev libnetfilter-queue-dev libmnl-dev
+          sh scripts/build-linux.sh
+          sh scripts/package-linux.sh "$BUILD_VERSION"
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flowtunnel-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  native:
+    name: Build Android ${{ matrix.abi }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        abi: [arm64-v8a, x86_64]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build with the pinned NDK
+        run: |
+          unset ANDROID_NDK_HOME ANDROID_NDK_ROOT
+          sh scripts/build-android.sh "${{ matrix.abi }}"
+          readelf -h "bin/android/${{ matrix.abi }}/flowtunnel"
+
+      - name: Stage native client for APK
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: native-${{ matrix.abi }}
+          path: bin/android/${{ matrix.abi }}/flowtunnel
+          if-no-files-found: error
+          retention-days: 1
+
+  android:
+    name: Sign and test universal Android APK
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-arm64-v8a
+          path: bin/android/arm64-v8a
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-x86_64
+          path: bin/android/x86_64
+
+      - name: Build and verify debug APK
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'system-images;android-35;google_apis;x86_64' emulator
+          pwsh -File scripts/build-apk.ps1 -Platform android-35 -BuildTools 35.0.0
+
+      - name: Install and test on Android 15
+        run: |
+          sudo chown "$USER" /dev/kvm
+          echo no | avdmanager create avd -n flowtunnel -k 'system-images;android-35;google_apis;x86_64'
+          "$ANDROID_HOME/emulator/emulator" -avd flowtunnel -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader &
+          trap 'adb emu kill || true' EXIT
+          timeout 300 bash -c 'until adb shell getprop sys.boot_completed 2>/dev/null | grep -q 1; do sleep 3; done'
+          adb install bin/flowtunnel-debug.apk
+          adb shell am start -W io.flowtunnel/.MainActivity
+          python3 tests/android_package_test.py
+
+      - name: Package universal debug APK
+        run: |
+          mkdir -p dist
+          apk="flowtunnel-$BUILD_VERSION-android-debug.apk"
+          cp bin/flowtunnel-debug.apk "dist/$apk"
+          cd dist
+          sha256sum "$apk" > "$apk.sha256"
+
+      - name: Upload Android package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: flowtunnel-android-debug
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
   release:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [windows, linux, android]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - name: Download tested Windows package
+      - name: Download tested packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: flowtunnel-windows-x64
+          pattern: flowtunnel-*
+          merge-multiple: true
           path: dist
 
       - name: Publish release and assets
@@ -108,9 +217,10 @@ jobs:
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
+          (cd dist && sha256sum -c -- *.sha256)
           flags=()
           if [[ "$RELEASE_TAG" == v0.* || "$RELEASE_TAG" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "$RELEASE_TAG" dist/*.zip dist/*.sha256 \
+          gh release create "$RELEASE_TAG" dist/*.zip dist/*.tar.gz dist/*.apk dist/*.sha256 \
             --verify-tag --title "FlowTunnel $RELEASE_TAG" --generate-notes "${flags[@]}"
