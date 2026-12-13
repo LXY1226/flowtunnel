@@ -13,6 +13,7 @@ import android.widget.*;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.InputStreamReader;
+import java.util.ArrayList;
 import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 import org.json.JSONObject;
@@ -24,6 +25,7 @@ public class MainActivity extends Activity {
     private Profiles profiles;
     private String selected;
     private LinearLayout page;
+    private boolean connections;
     private Thread ping;
     private String pingResult;
     private static final String LOCAL_NOTE = "本机其他应用也可访问此端口。请仅映射可信服务。";
@@ -83,7 +85,10 @@ public class MainActivity extends Activity {
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR);
         try {
             profiles = new Profiles(this);
-            if (state != null) selected = state.getString("name");
+            if (state != null) {
+                selected = state.getString("name");
+                connections = state.getBoolean("connections");
+            }
         } catch (Exception e) {
             new AlertDialog.Builder(this).setMessage("无法打开 Android 密钥库，请解锁设备后重试。")
                     .setOnDismissListener(d -> finish()).setPositiveButton("关闭", null).show();
@@ -93,6 +98,7 @@ public class MainActivity extends Activity {
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putString("name", selected);
+        out.putBoolean("connections", connections);
     }
 
     @Override public void onResume() {
@@ -103,6 +109,7 @@ public class MainActivity extends Activity {
 
     @Override public void onPause() {
         TunnelService.changed = null;
+        TunnelService.trafficChanged = null;
         super.onPause();
     }
 
@@ -118,7 +125,10 @@ public class MainActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (selected == null) super.onBackPressed();
+        if (connections) {
+            connections = false;
+            render();
+        } else if (selected == null) super.onBackPressed();
         else {
             cancelPing();
             selected = null;
@@ -128,6 +138,9 @@ public class MainActivity extends Activity {
 
     private void render() {
         if (profiles == null) return;
+        TunnelService.trafficChanged = null;
+        if (selected == null || !selected.equals(TunnelService.active) || !TunnelService.ready)
+            connections = false;
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         if (Build.VERSION.SDK_INT >= 35) {
@@ -147,6 +160,13 @@ public class MainActivity extends Activity {
         title.setPadding(dp(10), 0, 0, 0);
         title.setMinHeight(dp(48));
         expand(title);
+        if (connections) {
+            title.setText("当前连接");
+            page = null;
+            new ConnectionList(body, bar, title);
+            setContentView(root);
+            return;
+        }
         ScrollView scroll = new ScrollView(this);
         body.addView(scroll, MATCH_PARENT, MATCH_PARENT);
         page = box(scroll, false, 16);
@@ -179,6 +199,11 @@ public class MainActivity extends Activity {
         } else {
             tunnel(selected);
             if (!selected.equals(TunnelService.active)) action(bar, "编辑", () -> edit(selected));
+            else if (TunnelService.ready) action(bar, "连接", () -> {
+                cancelPing();
+                connections = true;
+                render();
+            });
             try {
                 Profile p = profiles.load(selected);
                 section("连接诊断");
@@ -210,6 +235,96 @@ public class MainActivity extends Activity {
             if (!selected.equals(TunnelService.active)) action(page, "删除隧道", this::confirmDelete);
         }
         setContentView(root);
+    }
+
+    private final class ConnectionList extends BaseAdapter implements SearchView.OnQueryTextListener {
+        private final ArrayList<Traffic.Connection> rows = new ArrayList<>();
+        private final TextView title, rates, totals, empty;
+        private String query = "";
+
+        ConnectionList(LinearLayout body, LinearLayout bar, TextView title) {
+            this.title = title;
+            SearchView search = new SearchView(MainActivity.this);
+            search.setQueryHint("地址、端口或协议");
+            search.setOnQueryTextListener(this);
+            search.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            search.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);
+            search.setMaxWidth(getResources().getDisplayMetrics().widthPixels - dp(80));
+            search.setOnSearchClickListener(v -> title.setVisibility(View.GONE));
+            search.setOnCloseListener(() -> {
+                title.setVisibility(View.VISIBLE);
+                return false;
+            });
+            bar.addView(search, WRAP_CONTENT, WRAP_CONTENT);
+            LinearLayout summary = box(body, false, 16);
+            rates = label(summary, "", 18, INK, true);
+            totals = label(summary, "", 14, MUTED, false);
+            totals.setPadding(0, dp(5), 0, 0);
+            empty = label(body, "", 16, MUTED, false);
+            empty.setGravity(Gravity.CENTER);
+            empty.setPadding(0, dp(28), 0, 0);
+            ListView list = new ListView(MainActivity.this);
+            list.setAdapter(this);
+            list.setEmptyView(empty);
+            list.setDivider(null);
+            list.setDividerHeight(dp(6));
+            list.setPadding(dp(12), 0, dp(12), dp(16));
+            list.setClipToPadding(false);
+            body.addView(list, MATCH_PARENT, MATCH_PARENT);
+            TunnelService.trafficChanged = this::refresh;
+            refresh();
+        }
+
+        private void refresh() {
+            Traffic traffic = TunnelService.traffic;
+            if (traffic == null) {
+                empty.setText("正在等待流量统计…");
+                return;
+            }
+            title.setText("当前连接 · " + traffic.connections.size());
+            rates.setText(traffic.total.rates());
+            totals.setText("本次累计   " + traffic.total.totals());
+            rows.clear();
+            for (Traffic.Connection item : traffic.connections.values()) {
+                if (query.isEmpty() || item.route.contains(query)
+                        || item.transport.toLowerCase(Locale.ROOT).contains(query)) rows.add(item);
+            }
+            empty.setText(query.isEmpty() ? "暂无活动连接" : "没有匹配的连接");
+            notifyDataSetChanged();
+        }
+
+        @Override public boolean onQueryTextSubmit(String text) { return false; }
+
+        @Override public boolean onQueryTextChange(String text) {
+            query = text.trim().toLowerCase(Locale.ROOT);
+            refresh();
+            return true;
+        }
+
+        @Override public int getCount() { return rows.size(); }
+        @Override public Traffic.Connection getItem(int position) { return rows.get(position); }
+        @Override public long getItemId(int position) { return getItem(position).id; }
+        @Override public boolean hasStableIds() { return true; }
+        @Override public boolean isEnabled(int position) { return false; }
+        @Override public boolean areAllItemsEnabled() { return false; }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            LinearLayout row = (LinearLayout) recycled;
+            if (row == null) {
+                row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(16), dp(12), dp(16), dp(12));
+                row.setBackground(shape(WHITE, 14));
+                label(row, "", 15, INK, true);
+                label(row, "", 14, GREEN, true).setPadding(0, dp(6), 0, dp(4));
+                label(row, "", 14, MUTED, false);
+            }
+            Traffic.Connection item = getItem(position);
+            ((TextView) row.getChildAt(0)).setText(item.route);
+            ((TextView) row.getChildAt(1)).setText(item.transport + "   " + item.counters.rates());
+            ((TextView) row.getChildAt(2)).setText("累计   " + item.counters.totals());
+            return row;
+        }
     }
 
     private void startPing(Profile profile) {

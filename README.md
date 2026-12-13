@@ -25,6 +25,21 @@ flowtunnel forward client.toml 18080 8080
 
 FT01 握手的模式字段受认证保护。模式 1 是 TCP 字节流，模式 3 每个加密 Data 记录携带一个 UDP 数据报，沿用严格递增的记录序号。模式 3 的端口 0 仅用于单次 16 字节回显，不打开目标 socket。所有操作都需要通过双向握手确认。
 
+## 客户端连接与流量
+
+Android 开启隧道后，点击隧道名称，再点右上角 **连接**。列表每秒刷新，可按地址、端口或传输方式搜索。顶部显示本次启动以来的累计流量及最近采样间隔的平均速率，搜索只过滤列表。
+
+Windows、Linux 和 Android 的命令行客户端可在启动时加上 `--debug`。调试接口使用进程标准输出，无需监听管理端口。调用方需持续读取输出，并只解析以 `FT_STATS ` 开头的行，后半部分为 JSON。
+
+```sh
+flowtunnel run client.toml --debug
+flowtunnel forward client.toml 18080 8080 --debug
+```
+
+- `elapsed_ms` 是单调时钟计时的运行毫秒数。`up` 和 `down` 是客户端视角的累计业务字节，包括已关闭连接，不含握手、加密帧头和重传开销。计数表示本端完成写入，不能证明对端业务已处理。
+- `connections` 只包含当前 TCP 连接和 UDP 会话。每项有本次运行内唯一的 `id`、`source`、`target`、`transport`（`tcp`、`udp-over-tcp` 或 `fake-tcp`）和独立的 `up`、`down`。透明模式显示虚拟目标地址，端口转发显示服务端回环目标。UDP 会话在空闲回收前可显示为零速率。
+- 速率按相邻样本的字节差除以时间差计算。两次采样之间即已关闭的短连接只计入总量。快照包含连接地址和端口，请妥善处理重定向的日志。
+
 ## Windows 构建
 
 需要 Windows x64、Visual Studio 2026 C++ 工具链、CMake、PowerShell 和 Python 3（仅本地测试需要 Python）。

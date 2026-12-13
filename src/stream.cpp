@@ -198,7 +198,7 @@ read_confirmation(const Socket &socket, const std::shared_ptr<Session> &session,
 }
 
 asio::awaitable<void>
-send_records(const Socket &local, const Socket &remote, const std::shared_ptr<Session> &session)
+send_records(const Socket &local, const Socket &remote, const std::shared_ptr<Session> &session, Counters *bytes)
 {
     Bytes buffer(32 * 1024 + 1);
     buffer[0] = DataRecord;
@@ -215,6 +215,8 @@ send_records(const Socket &local, const Socket &remote, const std::shared_ptr<Se
             {
                 stage = "write_tunnel";
                 co_await write_record(remote, session, std::span<const std::uint8_t>(buffer).first(size + 1));
+                if (bytes)
+                    bytes->up.fetch_add(size, std::memory_order_relaxed);
             }
             if (error == asio::error::eof)
             {
@@ -237,7 +239,7 @@ send_records(const Socket &local, const Socket &remote, const std::shared_ptr<Se
 }
 
 asio::awaitable<void>
-receive_records(const Socket &remote, const Socket &local, const std::shared_ptr<Session> &session)
+receive_records(const Socket &remote, const Socket &local, const std::shared_ptr<Session> &session, Counters *bytes)
 {
     std::uint64_t expected = 2;
     std::string_view stage = "read_tunnel_header";
@@ -264,6 +266,8 @@ receive_records(const Socket &remote, const Socket &local, const std::shared_ptr
                 stage = "write_plain";
                 co_await asio::async_write(
                     *local, asio::buffer(plaintext.data() + 1, plaintext.size() - 1), use_awaitable);
+                if (bytes)
+                    bytes->down.fetch_add(plaintext.size() - 1, std::memory_order_relaxed);
             }
             else if (plaintext[0] == FinRecord && plaintext.size() == 1)
             {
@@ -284,7 +288,7 @@ receive_records(const Socket &remote, const Socket &local, const std::shared_ptr
 }
 
 asio::awaitable<void>
-bridge(const Socket &local, const Socket &remote, const std::shared_ptr<Session> &session)
+bridge(const Socket &local, const Socket &remote, const std::shared_ptr<Session> &session, Counters *bytes = nullptr)
 {
     using namespace asio::experimental;
     auto executor = co_await asio::this_coro::executor;
@@ -292,8 +296,8 @@ bridge(const Socket &local, const Socket &remote, const std::shared_ptr<Session>
     {
         auto [order, outgoing, incoming] =
             co_await make_parallel_group(
-                asio::co_spawn(executor, send_records(local, remote, session), asio::deferred),
-                asio::co_spawn(executor, receive_records(remote, local, session), asio::deferred))
+                asio::co_spawn(executor, send_records(local, remote, session, bytes), asio::deferred),
+                asio::co_spawn(executor, receive_records(remote, local, session, bytes), asio::deferred))
                 .async_wait(wait_for_one_error(), asio::deferred);
         if (outgoing || incoming)
         {
@@ -518,11 +522,12 @@ connect_tunnel(std::string endpoint, Key key, Mode mode, std::uint16_t port, boo
 }
 
 asio::awaitable<void>
-relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_t port, bool protect)
+relay_connection(tcp::socket socket, std::string endpoint, Key key, std::uint16_t port, bool protect,
+             std::shared_ptr<Counters> bytes)
 {
     auto local = std::make_shared<tcp::socket>(std::move(socket));
     auto tunnel = co_await connect_tunnel(std::move(endpoint), key, Stream, port, protect, local->local_endpoint().port());
-    co_await bridge(local, tunnel.socket, tunnel.session);
+    co_await bridge(local, tunnel.socket, tunnel.session, bytes.get());
 }
 
 struct ServerState
@@ -605,12 +610,13 @@ serve_stream(tcp::acceptor &listener, Key key)
 }
 
 asio::awaitable<void>
-relay_stream(tcp::socket local, std::string endpoint, Key key, std::uint16_t port, bool protect)
+relay_stream(tcp::socket local, std::string endpoint, Key key, std::uint16_t port, bool protect,
+             std::shared_ptr<Counters> bytes)
 {
     auto executor = co_await asio::this_coro::executor;
     auto &io = static_cast<asio::io_context &>(executor.context());
     co_await asio::co_spawn(
-        asio::make_strand(io), relay_connection(std::move(local), std::move(endpoint), key, port, protect), use_awaitable);
+        asio::make_strand(io), relay_connection(std::move(local), std::move(endpoint), key, port, protect, std::move(bytes)), use_awaitable);
 }
 
 asio::awaitable<DatagramStream>

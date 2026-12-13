@@ -204,16 +204,26 @@ main(int argc, char **argv)
             return 0;
         }
         const std::string_view command = argc > 1 ? argv[1] : "";
+        const bool debug = (command == "run" || command == "forward") &&
+                           std::string_view(argv[argc - 1]) == "--debug";
+        if (debug)
+            --argc;
         if (!(argc == 3 && (command == "run" || command == "check" || command == "ping")) &&
             !(argc == 5 && command == "forward"))
             throw std::runtime_error(
-                "usage: flowtunnel genkey | check|run|ping <config.toml> | forward <config.toml> <local> <target>");
+                "usage: flowtunnel genkey | check|ping <config.toml> | run <config.toml> [--debug] | forward <config.toml> <local> <target> [--debug]");
         // The Android service keeps stdin open after a NUL-terminated TOML document.
         const bool supervised = std::string_view(argv[2]) == "-";
         std::string document;
         if (supervised && (!std::getline(std::cin, document, '\0') || std::cin.eof()))
             throw std::runtime_error("incomplete configuration on stdin");
         auto config = configuration(supervised ? toml::parse(document) : toml::parse_file(argv[2]));
+        if (debug)
+        {
+            if (config.server)
+                throw std::runtime_error("--debug requires client mode");
+            config.traffic = std::make_shared<ft::Traffic>();
+        }
         if (command == "ping")
             return ft::run_ping(config);
         if (command == "forward")

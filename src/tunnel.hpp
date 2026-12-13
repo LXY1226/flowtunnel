@@ -1,5 +1,6 @@
 #pragma once
 #include "protocol.hpp"
+#include "traffic.hpp"
 #include <asio.hpp>
 #include <chrono>
 #include <memory>
@@ -15,6 +16,7 @@ struct Config
     std::uint32_t tun_address = 0x0ac80002;
     std::vector<std::string> lan_interfaces{};
     std::chrono::seconds udp_path_lifetime{ 60 };
+    std::shared_ptr<Traffic> traffic{};
 };
 class Runtime
 {

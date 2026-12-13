@@ -59,7 +59,9 @@ run_forward(const Config &config, std::uint16_t local, std::uint16_t target, boo
 #else
     (void)supervised;
 #endif
-    start_forward(io, config.address, config.key, local, target);
+    if (config.traffic)
+        config.traffic->start(io);
+    start_forward(io, config.address, config.key, local, target, config.traffic);
     std::cout << "client ready address=127.0.0.1:" << local << " target=" << target
               << " tcp=tcp udp=udp-over-tcp" << std::endl;
     io.run();

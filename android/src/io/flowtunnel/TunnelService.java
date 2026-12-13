@@ -26,6 +26,8 @@ public final class TunnelService extends Service {
     static volatile String status = "已关闭";
     static volatile boolean ready;
     static Runnable changed;
+    static Runnable trafficChanged;
+    static Traffic traffic;
 
     private static Profile pendingConfig;
     private static volatile Process shell;
@@ -93,6 +95,7 @@ public final class TunnelService extends Service {
             String result = runClient(config);
             MAIN.post(() -> {
                 shell = null;
+                traffic = null;
                 active = null;
                 ready = false;
                 stopForeground(STOP_FOREGROUND_REMOVE);
@@ -119,13 +122,13 @@ public final class TunnelService extends Service {
 
     private String runClient(Profile config) {
         File binary = new File(getApplicationInfo().nativeLibraryDir, "libflowtunnel.so");
-        String command = "[ \"$(id -u)\" = 0 ] || exit 1; echo FT_ROOT; exec '" + binary + "' run -";
+        String command = "[ \"$(id -u)\" = 0 ] || exit 1; echo FT_ROOT; exec '" + binary + "' run - --debug";
         String failure = config.root ? "未获得 Root 权限" : "无法启动本地转发，请检查端口是否可用";
         try {
             if (stopping)
                 return "已关闭";
             ProcessBuilder builder = config.root ? new ProcessBuilder("su", "-c", command)
-                    : new ProcessBuilder(binary.getPath(), "forward", "-", config.localPort, config.targetPort);
+                    : new ProcessBuilder(binary.getPath(), "forward", "-", config.localPort, config.targetPort, "--debug");
             Process process = builder.redirectErrorStream(true).start();
             shell = process;
             if (stopping)
@@ -134,6 +137,7 @@ public final class TunnelService extends Service {
                 config.send(process.getOutputStream());
             try (BufferedReader output = new BufferedReader(new InputStreamReader(
                     process.getInputStream(), StandardCharsets.UTF_8))) {
+                Traffic previous = null;
                 String line;
                 while ((line = output.readLine()) != null) {
                     if (config.root && line.equals("FT_ROOT") && !stopping) {
@@ -148,6 +152,18 @@ public final class TunnelService extends Service {
                                 showNotification();
                             }
                         });
+                    } else if (line.startsWith("FT_STATS ") && !stopping) {
+                        try {
+                            Traffic next = new Traffic(line.substring("FT_STATS ".length()), previous);
+                            previous = next;
+                            MAIN.post(() -> {
+                                if (stopping) return;
+                                traffic = next;
+                                if (trafficChanged != null) trafficChanged.run();
+                            });
+                        } catch (org.json.JSONException ignored) {
+                            // Ignore a damaged telemetry sample without interrupting user traffic.
+                        }
                     } else if (line.startsWith("fatal: ")) {
                         if (config.root) failure = "启动失败，请检查配置、TUN、NFQUEUE 和路由占用";
                     }

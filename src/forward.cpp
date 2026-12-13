@@ -24,7 +24,8 @@ report(const char *protocol, std::exception_ptr failure)
 }
 
 asio::awaitable<void>
-accept_tcp(tcp::acceptor listener, std::string endpoint, Key key, std::uint16_t target_port)
+accept_tcp(tcp::acceptor listener, std::string endpoint, Key key, std::uint16_t target_port,
+           std::shared_ptr<Traffic> traffic)
 {
     auto active = std::make_shared<std::size_t>(0);
     for (;;)
@@ -32,10 +33,20 @@ accept_tcp(tcp::acceptor listener, std::string endpoint, Key key, std::uint16_t 
         auto socket = co_await listener.async_accept(use_awaitable);
         if (*active >= 128)
             continue;
+        std::shared_ptr<Counters> bytes;
+        if (traffic)
+        {
+            asio::error_code error;
+            const auto source = socket.remote_endpoint(error);
+            if (error)
+                continue;
+            bytes = traffic->track(source.address().to_v4(), source.port(), asio::ip::address_v4::loopback(),
+                                   target_port, "tcp");
+        }
         ++*active;
         asio::co_spawn(
             listener.get_executor(),
-            relay_stream(std::move(socket), endpoint, key, target_port, false),
+            relay_stream(std::move(socket), endpoint, key, target_port, false, std::move(bytes)),
             [active](std::exception_ptr failure) {
                 --*active;
                 report("TCP", failure);
@@ -46,6 +57,7 @@ accept_tcp(tcp::acceptor listener, std::string endpoint, Key key, std::uint16_t 
 struct UdpFlow
 {
     asio::experimental::channel<void(asio::error_code, Bytes)> pending;
+    std::shared_ptr<Counters> bytes;
     std::size_t queued_bytes = 0;
     Clock::time_point last_activity = Clock::now();
 
@@ -66,6 +78,8 @@ struct UdpFlow
             auto packet = co_await pending.async_receive(use_awaitable);
             queued_bytes -= packet.size();
             co_await send_datagram(stream, packet);
+            if (bytes)
+                bytes->up += packet.size();
             last_activity = Clock::now();
         }
     }
@@ -76,6 +90,8 @@ struct UdpFlow
         {
             auto packet = co_await receive_datagram(stream);
             co_await socket.async_send_to(asio::buffer(packet), source, use_awaitable);
+            if (bytes)
+                bytes->down += packet.size();
             last_activity = Clock::now();
         }
     }
@@ -107,7 +123,8 @@ struct UdpFlow
 };
 
 asio::awaitable<void>
-accept_udp(std::shared_ptr<udp::socket> socket, std::string endpoint, Key key, std::uint16_t target_port)
+accept_udp(std::shared_ptr<udp::socket> socket, std::string endpoint, Key key, std::uint16_t target_port,
+           std::shared_ptr<Traffic> traffic)
 {
     auto flows = std::make_shared<std::map<udp::endpoint, UdpFlow>>();
     Bytes buffer(65507);
@@ -131,6 +148,9 @@ accept_udp(std::shared_ptr<udp::socket> socket, std::string endpoint, Key key, s
         if (flows->size() >= 64)
             continue;
         auto &flow = flows->try_emplace(source, socket->get_executor()).first->second;
+        if (traffic)
+            flow.bytes = traffic->track(source.address().to_v4(), source.port(), asio::ip::address_v4::loopback(),
+                                        target_port, "udp-over-tcp");
         flow.enqueue({ buffer.data(), size });
         asio::co_spawn(
             socket->get_executor(),
@@ -152,13 +172,14 @@ listener_stopped(std::exception_ptr failure)
 } // namespace
 
 void
-start_forward(asio::io_context &io, std::string endpoint, Key key, std::uint16_t local_port, std::uint16_t target_port)
+start_forward(asio::io_context &io, std::string endpoint, Key key, std::uint16_t local_port, std::uint16_t target_port,
+           std::shared_ptr<Traffic> traffic)
 {
     auto loopback = asio::ip::address_v4::loopback();
     tcp::acceptor listener(io, tcp::endpoint(loopback, local_port), false);
     auto socket = std::make_shared<udp::socket>(io, udp::endpoint(loopback, local_port));
-    asio::co_spawn(io, accept_tcp(std::move(listener), endpoint, key, target_port), listener_stopped);
-    asio::co_spawn(io, accept_udp(std::move(socket), std::move(endpoint), key, target_port), listener_stopped);
+    asio::co_spawn(io, accept_tcp(std::move(listener), endpoint, key, target_port, traffic), listener_stopped);
+    asio::co_spawn(io, accept_udp(std::move(socket), std::move(endpoint), key, target_port, traffic), listener_stopped);
 }
 
 } // namespace ft

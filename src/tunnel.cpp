@@ -187,6 +187,7 @@ struct Runtime::Impl::DatagramFlow : std::enable_shared_from_this<DatagramFlow>
     uint16_t target_port = 0, last_attempt_port = 0;
     bool server = false, closed = false, rejected = false, opened = false, commit_sent = false;
     std::shared_ptr<DatagramPath> tx, candidate, retired;
+    std::shared_ptr<Counters> bytes;
     DatagramAssembler assembler;
     DatagramAssembler::Statistics reported_reassembly;
     std::deque<Bytes> queued;
@@ -919,6 +920,7 @@ Runtime::Impl::DatagramFlow::close(bool notify)
 {
     if (closed)
         return;
+    bytes.reset();
     report_reassembly(true);
     if (notify && tx && tx->session && !owner.stopping)
         try
@@ -982,6 +984,8 @@ Runtime::Impl::DatagramFlow::send_datagram(std::span<const uint8_t> data)
         return;
     for (const auto &part : split_datagram(data, ++id, tx->chunk))
         tx->encrypted(part);
+    if (bytes)
+        bytes->up += data.size();
 }
 
 void
@@ -1051,6 +1055,8 @@ Runtime::Impl::DatagramFlow::receive(std::span<const uint8_t> plain)
         put16(reply, 6, 0);
 #endif
         owner.capture->send(reply, out);
+        if (bytes)
+            bytes->down += data->size();
     }
 }
 
@@ -1133,6 +1139,8 @@ Runtime::Impl::DatagramFlow::start()
 void
 Runtime::Impl::start()
 {
+    if (config.traffic)
+        config.traffic->start(io);
     auto [host, port_text] = split_address(config.address);
     public_port = static_cast<uint16_t>(std::stoi(port_text));
     listener.open(tcp::v4());
@@ -1337,6 +1345,9 @@ Runtime::Impl::application_udp(const Packet &p, const PacketAddress &address)
             return;
         f = std::make_shared<DatagramFlow>(*this, false);
         f->flow = key;
+        if (config.traffic)
+            f->bytes = config.traffic->track(asio::ip::address_v4(key.source), key.source_port,
+                                             asio::ip::address_v4(config.virtual_ip), key.target_port, "fake-tcp");
         f->target_port = p.dst_port;
         f->address = address;
         do
@@ -1464,13 +1475,17 @@ Runtime::Impl::accept_proxy()
         }
         auto m = entry->second;
         m->accepted = true;
+        std::shared_ptr<Counters> bytes;
+        if (config.traffic)
+            bytes = config.traffic->track(asio::ip::address_v4(m->flow.source), m->flow.source_port,
+                                          asio::ip::address_v4(config.virtual_ip), m->flow.target_port, "tcp");
 #ifndef _WIN32
         std::cout << "TCP session source=" << asio::ip::address_v4(m->flow.source) << ':' << m->flow.source_port
                   << " target=" << m->flow.target_port << std::endl;
 #endif
         asio::co_spawn(
             asio::make_strand(io),
-            relay_stream(std::move(local), config.address, config.key, m->flow.target_port),
+            relay_stream(std::move(local), config.address, config.key, m->flow.target_port, true, std::move(bytes)),
             [this, m](std::exception_ptr error) {
                 if (error && !stopping)
                 {

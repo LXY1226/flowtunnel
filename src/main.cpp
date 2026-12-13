@@ -232,11 +232,21 @@ wmain(int argc, wchar_t **argv)
                 request_stop);
         }
         const std::wstring_view command = argc > 1 ? argv[1] : L"";
+        const bool debug = (command == L"run" || command == L"forward") &&
+                           std::wstring_view(argv[argc - 1]) == L"--debug";
+        if (debug)
+            --argc;
         if (!(argc == 3 && (command == L"run" || command == L"check" || command == L"ping")) &&
             !(argc == 5 && command == L"forward"))
             throw std::runtime_error(
-                "usage: flowtunnel genkey | check|run|ping <config.toml> | forward <config.toml> <local> <target> | service <service-name> <config.toml> <log-directory>");
+                "usage: flowtunnel genkey | check|ping <config.toml> | run <config.toml> [--debug] | forward <config.toml> <local> <target> [--debug] | service <service-name> <config.toml> <log-directory>");
         auto config = configuration(argv[2]);
+        if (debug)
+        {
+            if (config.server)
+                throw std::runtime_error("--debug requires client mode");
+            config.traffic = std::make_shared<ft::Traffic>();
+        }
         if (command == L"ping")
             return ft::run_ping(config);
         if (command == L"forward")

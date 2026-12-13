@@ -35,6 +35,9 @@ jobs:
       - name: Build and run native tests
         run: ./scripts/build.ps1
 
+      - name: Verify client traffic counters
+        run: python tests/debug_forward.py --exe bin/flowtunnel.exe --server build/Release/flowtunnel_tests.exe
+
       - name: Run WinDivert end-to-end tests
         run: |
           python -m pip install -r tests/requirements.txt
@@ -102,6 +105,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libssl-dev libnetfilter-queue-dev libmnl-dev
           sh scripts/build-linux.sh
+          python3 tests/debug_forward.py --exe bin/linux/flowtunnel --server build/linux/flowtunnel_tests
           sh scripts/package-linux.sh "$BUILD_VERSION"
 
       - name: Upload Linux package
@@ -162,9 +166,13 @@ jobs:
           name: native-x86_64
           path: bin/android/x86_64
 
+      - name: Install Android command-line tools
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0 system-images;android-35;google_apis;x86_64 emulator'
+
       - name: Build and verify debug APK
         run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0' 'system-images;android-35;google_apis;x86_64' emulator
           pwsh -File scripts/build-apk.ps1 -Platform android-35 -BuildTools 35.0.0
 
       - name: Install and test on Android 15
